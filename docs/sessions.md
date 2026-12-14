@@ -14,6 +14,12 @@ mena ss --include-subagents
 mena ss --json
 mena ss --list
 mena ss rename codex:019f... "Refactor session catalog"
+mena ss search "refactor" --limit 20
+mena ss inspect codex:019f... --all
+mena ss resume codex:019f...
+mena ss export codex:019f... --out session.md
+mena ss trash list
+mena ss trash restore codex:019f...
 mena ss --since-days 7
 mena ss --include-archived
 mena ss restore codex:019f...
@@ -21,10 +27,16 @@ mena ss relocate /old/project /new/project
 mena ss relocate /old/project /new/project --yes "<token>"
 ```
 
+To speed up large local catalogs without copying transcripts out of provider
+stores, `mena` maintains a bounded binary metadata and directory-mtime cache at
+`$XDG_CACHE_HOME/mena/sessions-v3.bin` (or the platform cache directory).
+Unchanged provider subtrees skip re-parsing and `mena ss search` scans transcript
+files concurrently across worker threads.
+
 `--provider` accepts `claude`, `codex`, `cursor`, `gemini`, `goose`, `grok`,
-`opencode`, `pi`, or `omp`; `goose` has no native local session catalog and
-always lists nothing. `--limit` must be at least 1. Cursor and Grok draft
-sessions without messages are hidden unless `--include-empty` is present.
+`opencode`, `pi`, `omp`, or `agy`; `goose` has no native local session catalog and
+always lists nothing. `--limit` must be at least 1. Cursor, Grok, and Antigravity (`agy`) draft
+sessions without messages/steps are hidden unless `--include-empty` is present.
 Archived Cursor sessions are hidden unless `--include-archived` is present.
 `--since-days N` keeps sessions updated within the last N days of 86400 seconds.
 SubAgent sessions identified by native metadata are hidden by default in the
@@ -33,7 +45,8 @@ also supports `a` to toggle visibility. Filters apply before `--limit`, so hidde
 SubAgents do not consume the limit.
 
 Identification uses Codex `session_meta.payload.source.subagent`, OpenCode
-`parentID`, and Cursor `isSubagent` (native column or JSON header). The list marks
+`parentID`, Cursor `isSubagent` (native column or JSON header), and Antigravity
+`parent_conversation_id` / `nesting_depth`. The list marks
 these rows with `[SubAgent]` in a dedicated `Type` column (`-` for other rows);
 the plain table prefixes the title instead. Details show the parent session ID when recorded.
 Codex forks alone do not imply a SubAgent. Titles and timestamps are never used
@@ -69,6 +82,7 @@ the current surface's number keeps its state. Nothing is persisted to disk.
 | `Space` | Toggle a delete mark on the selected row |
 | `Enter` / `i` | Open the selected session (or expand a group header) |
 | `t` | Rename the selected session (Enter saves, Esc cancels) |
+| `y` | Copy the native resume command to the clipboard |
 | `r` | Resume with the provider's native CLI |
 | `R` | Hand off to another installed agent |
 | `d`, then lowercase `y` | Move the selected session, or every marked session, to the mena trash |
@@ -113,6 +127,7 @@ Inside the detail view:
 | `n` / `N` | Jump to the next / previous match after a search |
 | `c` / `x` | Copy / export Markdown using the active preview scope |
 | `t` | Rename this session and return to the list |
+| `y` | Copy the native resume command to the clipboard |
 | `r` | Resume this session |
 | `R` | Hand off to another installed agent |
 | `Esc` / `q` | Return to the list |
@@ -291,3 +306,31 @@ rebuilds that index.
 
 Token counts are taken from persisted `turn_completed.usage` fields when
 present. `costUsdTicks` is not converted into dollars.
+
+## Antigravity (`agy`) sessions
+
+Antigravity CLI stores conversation summaries in
+`~/.gemini/antigravity-cli/conversation_summaries.db` and per-conversation state
+across:
+
+```text
+~/.gemini/antigravity-cli/
+  conversation_summaries.db
+  conversations/<session-id>.db
+  presence/<session-id>.lock
+  brain/<session-id>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}
+```
+
+`mena` filters to CLI conversations (`app_data_dir = 'antigravity-cli'`), hides
+`step_count = 0` drafts unless `--include-empty` is present, and identifies
+SubAgents via `parent_conversation_id` / `nesting_depth > 0`. Detail loading
+prefers `transcript_full.jsonl` when within bounded read limits, strips the
+`<USER_REQUEST>` prompt envelope, and aggregates persisted `PLANNER_RESPONSE`
+token counts (`input_tokens`, `cache_read_tokens`, `output_tokens`). Live
+association checks open `presence/<id>.lock`, `brain/<id>/...`, and
+`conversations/<id>.db` file descriptors as well as `--conversation` /
+`--resume` / `-r` argv; unconfirmed `agy` processes fail closed for deletion.
+Resume invokes `agy --conversation <session-id>`, and deletion moves
+`brain/<id>/`, `conversations/<id>.db*`, `presence/<id>.lock`, and snapshotted
+rows from `conversation_summaries` / `conversation_parents` into the mena trash
+so `mena ss restore` can put them back.

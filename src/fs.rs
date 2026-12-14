@@ -97,6 +97,34 @@ pub fn parent_or_current(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Apply `f` over `items`, parallelizing with bounded worker threads above `min_parallel`.
+pub fn par_map<T: Sync, R: Send>(
+    items: &[T],
+    min_parallel: usize,
+    max_workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() < min_parallel || max_workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(max_workers)
+        .min(items.len());
+    let chunk_size = items.len().div_ceil(workers);
+    let f_ref = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(f_ref).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("parallel worker panicked"))
+            .collect()
+    })
+}
+
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;

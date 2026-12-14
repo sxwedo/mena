@@ -33,8 +33,6 @@ fn process_table_hides_commands_unless_verbose() {
             cwd: Some(PathBuf::from("/work/project")),
             started_at: 1,
             run_time: 125,
-            cpu_percent: 0.0,
-            memory_bytes: 0,
             status: "sleeping".to_owned(),
         },
     };

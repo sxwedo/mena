@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{
-    AgentKind, ProcessSnapshot, recognize_agent_with_custom, recognize_live_agents,
-    validate_custom_agents,
+    AgentKind, ProcessSnapshot, recognize_agent, recognize_agent_with_custom,
+    recognize_live_agents, validate_custom_agents,
 };
 use crate::settings::CustomAgentSettings;
 
@@ -16,8 +16,6 @@ fn process(pid: u32, executable: &str, command: &[&str]) -> ProcessSnapshot {
         cwd: Some(PathBuf::from("/work/project")),
         started_at: 1,
         run_time: 2,
-        cpu_percent: 0.0,
-        memory_bytes: 0,
         status: "sleeping".to_owned(),
     }
 }
@@ -219,4 +217,20 @@ fn grok_slug_collides_with_custom_agent_names() {
     )]);
     let error = validate_custom_agents(&custom).expect_err("grok name collision");
     assert!(error.to_string().contains("collides with a built-in"));
+}
+
+#[test]
+fn recognizes_windows_exe_agents_and_excludes_omp_extension_workers() {
+    assert_eq!(
+        recognize_agent(&process(11, "/opt/bin/claude.exe", &["claude.exe"])),
+        Some(AgentKind::ClaudeCode)
+    );
+    assert_eq!(
+        recognize_agent(&process(
+            12,
+            "/opt/bin/omp.exe",
+            &["omp.exe", "--extension", "foo"]
+        )),
+        None
+    );
 }

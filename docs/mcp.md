@@ -18,6 +18,7 @@ mena mcp --json
 mena mcp --provider codex --scope project
 mena mcp --source .codex/config.toml
 mena mcp --provider codex open codegraph
+mena mcp --provider codex toggle codegraph [--json]
 
 mena mcp --provider codex inspect codegraph
 mena mcp --provider codex inspect codegraph --json
@@ -38,6 +39,7 @@ Browser keys:
 - `o` opens the selected registration's exact source file at its definition;
 - `e` suspends the browser and edits that definition with `$VISUAL`, `$EDITOR`,
   or a terminal editor;
+- `t` toggles enabled/disabled state in place for editable TOML and JSON registrations;
 - `d` asks for lowercase-`y` confirmation before permanently removing a
   writable registration from its native source;
 - `p` first shows exactly what a probe would start — the selector, the source
@@ -94,8 +96,10 @@ uses an atomic permission-preserving replacement. JSONC, YAML, plugin, and
 managed sources fail closed because an automated rewrite cannot safely retain
 their comments or ownership semantics; use `e` and edit them deliberately.
 
-Editing or deleting a file does not force an already running client to reload;
-use that client's native reload/restart behavior when required.
+Editing, toggling, or deleting a file does not force an already running client to reload;
+use that client's native reload/restart behavior when required. `mena mcp toggle <name>` and
+TUI `t` reuse the same writable-source validation (`edit.rs`), preserve unrelated fields and
+atomic file permissions, and fail closed on plugin, managed, JSONC, and YAML sources.
 
 ## Beyond the split pane
 
@@ -260,16 +264,10 @@ The MCP feature is a deep module with a small provider-neutral catalog API:
 |---|---|
 | `src/lib.rs` | CLI arguments and command dispatch |
 | `src/controller.rs` | scan/filter/inspect orchestration and exit behavior |
-| `src/tui/mcp/` | grouped search, Spotlight detail, source actions, deletion confirmation, and probe worker |
+| `src/tui/mcp.rs` | grouped search, Spotlight detail, source/toggle actions, deletion confirmation, and probe integration |
 | `src/mcp.rs` | public models, catalog sorting, filters, source resolution, mutations, and probe gate |
-| `src/mcp/adapter.rs` | closed discovery seam and private connection material |
-| `src/mcp/adapter/edit.rs` | source-line location and validated native TOML/JSON updates/deletion |
-| `src/mcp/adapter/storage.rs` | bounded reads, nearest-project search, profile limits |
-| `src/mcp/adapter/codex.rs` | native TOML normalization |
-| `src/mcp/adapter/json_clients.rs` | Claude, Cursor, Gemini, OpenCode, OMP, and Pi formats |
-| `src/mcp/adapter/goose.rs` | Goose YAML extension normalization |
-| `src/mcp/adapter/plugins.rs` | enabled Claude/Codex plugin discovery and containment |
-| `src/mcp/adapter/common.rs` | common normalization, redaction, and raw/public split |
+| `src/mcp/adapter.rs` | closed client-config discovery seam (Codex TOML, JSON/JSONC, Goose YAML, plugins, redaction) and private connections |
+| `src/mcp/edit.rs` | source-line location and validated native TOML/JSON toggle and deletion |
 | `src/mcp/probe.rs` | explicit rmcp client, transports, catalog bounds, runtime models |
 | `src/editor.rs` | shell-free external editor selection and launch |
 | `src/view.rs` | human-readable table and detail rendering |

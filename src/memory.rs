@@ -1,9 +1,4 @@
 //! Provider-neutral discovery and safe handling of agent memory files.
-//!
-//! Memory files are the Markdown instruction and long-term-memory files each
-//! coding agent persists natively (for example `CLAUDE.md`, `AGENTS.md`, or
-//! `GEMINI.md`). Discovery is purely static: this module never launches a
-//! process and only reads regular files inside provider-owned roots.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,9 +8,25 @@ use serde::{Deserialize, Serialize};
 
 const MEMORY_PROVIDERS: &[&str] = &["claude", "codex", "cursor", "gemini", "goose", "omp", "pi"];
 const MEMORY_SCOPES: &[&str] = &["user", "project"];
-
-/// Upper bound for a single memory-file read.
 pub const MAX_MEMORY_BYTES: u64 = 1024 * 1024;
+
+const USER_FILES: &[(&str, &str, &str)] = &[
+    ("claude", "CLAUDE.md", ".claude/CLAUDE.md"),
+    ("codex", "AGENTS.md", ".codex/AGENTS.md"),
+    ("codex", "AGENTS.override.md", ".codex/AGENTS.override.md"),
+    ("pi", "AGENTS.md", ".pi/agent/AGENTS.md"),
+    ("omp", "AGENTS.md", ".omp/agent/AGENTS.md"),
+    ("goose", ".goosehints", ".config/goose/.goosehints"),
+    ("gemini", "GEMINI.md", ".gemini/GEMINI.md"),
+];
+
+const PROJECT_FILES: &[(&str, &str, &str)] = &[
+    ("claude", "CLAUDE.md", "CLAUDE.md"),
+    ("claude", "CLAUDE.local.md", "CLAUDE.local.md"),
+    ("codex", "AGENTS.md", "AGENTS.md"),
+    ("codex", "AGENTS.override.md", "AGENTS.override.md"),
+    ("goose", ".goosehints", ".goosehints"),
+];
 
 /// One discovered agent memory file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,103 +61,44 @@ impl MemoryCatalog {
     ///
     /// Returns an error if the workspace directory cannot be resolved.
     pub fn scan(home_dir: Option<&Path>, workspace_dir: Option<&Path>) -> Result<Self> {
-        let mut catalog = Self::default();
-
+        let mut cat = Self::default();
         if let Some(home) = home_dir {
-            // User scope
-            catalog.push_file(
-                "claude",
-                "user",
-                "CLAUDE.md",
-                &home.join(".claude/CLAUDE.md"),
-            );
-            catalog.push_file("codex", "user", "AGENTS.md", &home.join(".codex/AGENTS.md"));
-            catalog.push_file(
-                "codex",
-                "user",
-                "AGENTS.override.md",
-                &home.join(".codex/AGENTS.override.md"),
-            );
-            catalog.push_file("pi", "user", "AGENTS.md", &home.join(".pi/agent/AGENTS.md"));
-            catalog.push_file(
-                "omp",
-                "user",
-                "AGENTS.md",
-                &home.join(".omp/agent/AGENTS.md"),
-            );
-            catalog.push_file(
-                "goose",
-                "user",
-                ".goosehints",
-                &home.join(".config/goose/.goosehints"),
-            );
-            catalog.push_directory(
+            for &(p, n, rel) in USER_FILES {
+                cat.push_file(p, "user", n, &home.join(rel));
+            }
+            cat.push_directory(
                 "codex",
                 "user",
                 "memories",
                 &home.join(".codex/memories"),
-                &["md"],
+                "md",
             );
-            catalog.push_file(
-                "gemini",
-                "user",
-                "GEMINI.md",
-                &home.join(".gemini/GEMINI.md"),
-            );
-
-            if let Some(workspace) = workspace_dir {
-                // Claude's project key replaces both `/` and `-` with `-`.
-                // A hyphenated path can name another project's store, so mena
-                // leaves that directory unread instead of opening the wrong one.
-                if !workspace.to_string_lossy().contains('-') {
-                    let encoded = workspace.to_string_lossy().replace('/', "-");
-                    let auto_root = home.join(".claude/projects").join(encoded).join("memory");
-                    catalog.push_directory("claude", "project", "memory", &auto_root, &["md"]);
-                }
+            if let Some(ws) = workspace_dir
+                && !ws.to_string_lossy().contains('-')
+            {
+                let enc = ws.to_string_lossy().replace('/', "-");
+                cat.push_directory(
+                    "claude",
+                    "project",
+                    "memory",
+                    &home.join(".claude/projects").join(enc).join("memory"),
+                    "md",
+                );
             }
         }
-
-        if let Some(workspace) = workspace_dir {
-            catalog.push_file(
-                "claude",
-                "project",
-                "CLAUDE.md",
-                &workspace.join("CLAUDE.md"),
-            );
-            catalog.push_file(
-                "claude",
-                "project",
-                "CLAUDE.local.md",
-                &workspace.join("CLAUDE.local.md"),
-            );
-            catalog.push_file(
-                "codex",
-                "project",
-                "AGENTS.md",
-                &workspace.join("AGENTS.md"),
-            );
-            catalog.push_file(
-                "codex",
-                "project",
-                "AGENTS.override.md",
-                &workspace.join("AGENTS.override.md"),
-            );
-            catalog.push_file(
-                "goose",
-                "project",
-                ".goosehints",
-                &workspace.join(".goosehints"),
-            );
-            catalog.push_directory(
+        if let Some(ws) = workspace_dir {
+            for &(p, n, rel) in PROJECT_FILES {
+                cat.push_file(p, "project", n, &ws.join(rel));
+            }
+            cat.push_directory(
                 "cursor",
                 "project",
                 "rules",
-                &workspace.join(".cursor/rules"),
-                &["mdc"],
+                &ws.join(".cursor/rules"),
+                "mdc",
             );
         }
-
-        Ok(catalog)
+        Ok(cat)
     }
 
     #[must_use]
@@ -160,19 +112,16 @@ impl MemoryCatalog {
     ///
     /// Returns an actionable error when either filter is unsupported.
     pub fn filter(&self, provider: Option<&str>, scope: Option<&str>) -> Result<Vec<MemoryFile>> {
-        validate_filter("provider", provider, MEMORY_PROVIDERS)?;
-        validate_filter("scope", scope, MEMORY_SCOPES)?;
+        crate::ui::validate_filter("memory", "provider", provider, MEMORY_PROVIDERS, true)?;
+        crate::ui::validate_filter("memory", "scope", scope, MEMORY_SCOPES, true)?;
         Ok(self.matching(provider, scope).cloned().collect())
     }
 
-    /// Inspect one uniquely identified memory file.
-    ///
-    /// The name may be a bare file name or a `provider:scope:name` selector.
+    /// Inspect one uniquely identified memory file (`name` or `provider:scope:name`).
     ///
     /// # Errors
     ///
-    /// Returns an actionable error when no file matches, when the name is
-    /// ambiguous, or when the file cannot be read within the size bound.
+    /// Returns an error when missing, ambiguous, or unreadable within bounds.
     pub fn inspect(
         &self,
         name: &str,
@@ -188,22 +137,23 @@ impl MemoryCatalog {
     ///
     /// # Errors
     ///
-    /// Returns an actionable error when no file matches or the name is
-    /// ambiguous across providers/scopes.
+    /// Returns an error when missing or ambiguous across providers/scopes.
     pub fn resolve(
         &self,
         name: &str,
         provider: Option<&str>,
         scope: Option<&str>,
     ) -> Result<MemoryFile> {
-        validate_filter("provider", provider, MEMORY_PROVIDERS)?;
-        validate_filter("scope", scope, MEMORY_SCOPES)?;
-        let (name, name_provider, name_scope) = split_selector(name);
-        let provider = name_provider.or_else(|| provider.map(ToString::to_string));
-        let scope = name_scope.or_else(|| scope.map(ToString::to_string));
+        crate::ui::validate_filter("memory", "provider", provider, MEMORY_PROVIDERS, true)?;
+        crate::ui::validate_filter("memory", "scope", scope, MEMORY_SCOPES, true)?;
+        let mut parts = name.splitn(4, ':');
+        let (name, np, ns) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(p), Some(s), Some(n), None) => (n, Some(p), Some(s)),
+            _ => (name, None, None),
+        };
         let matches: Vec<_> = self
-            .matching(provider.as_deref(), scope.as_deref())
-            .filter(|file| file.name.eq_ignore_ascii_case(&name))
+            .matching(np.or(provider), ns.or(scope))
+            .filter(|f| f.name.eq_ignore_ascii_case(name))
             .collect();
         let file = matches
             .first()
@@ -212,7 +162,7 @@ impl MemoryCatalog {
         if matches.len() > 1 {
             let choices = matches
                 .iter()
-                .map(|file| format!("{}:{}:{}", file.provider, file.scope, file.name))
+                .map(|f| format!("{}:{}:{}", f.provider, f.scope, f.name))
                 .collect::<Vec<_>>()
                 .join(", ");
             bail!(
@@ -226,23 +176,22 @@ impl MemoryCatalog {
     ///
     /// # Errors
     ///
-    /// Fails closed when the path escapes a provider-owned root, is not a
-    /// regular file, or exceeds the bounded-read size.
+    /// Fails closed when escaping provider roots, symlinked, or oversized.
     pub fn read(&self, path: &Path) -> Result<String> {
         self.validate(path)?;
-        let metadata = fs::symlink_metadata(path)
+        let meta = fs::symlink_metadata(path)
             .with_context(|| format!("failed to inspect {}", path.display()))?;
-        if metadata.file_type().is_symlink() {
+        if meta.file_type().is_symlink() {
             bail!("refusing to read symlinked memory file {}", path.display());
         }
-        if !metadata.is_file() {
+        if !meta.is_file() {
             bail!("memory entry {} is not a regular file", path.display());
         }
-        if metadata.len() > MAX_MEMORY_BYTES {
+        if meta.len() > MAX_MEMORY_BYTES {
             bail!(
                 "memory file {} is {} bytes; mena refuses to read files over {} bytes",
                 path.display(),
-                metadata.len(),
+                meta.len(),
                 MAX_MEMORY_BYTES
             );
         }
@@ -253,16 +202,12 @@ impl MemoryCatalog {
     ///
     /// # Errors
     ///
-    /// Fails closed when the path escapes a provider-owned root or is not a
-    /// regular file; returns the removed path on success.
+    /// Fails closed when escaping provider roots or not a regular file.
     pub fn delete(&self, path: &Path) -> Result<PathBuf> {
-        self.validate(path)?;
-        let canonical = path
-            .canonicalize()
-            .with_context(|| format!("failed to resolve {}", path.display()))?;
-        let metadata = fs::symlink_metadata(&canonical)
+        let canonical = self.validate(path)?;
+        let meta = fs::symlink_metadata(&canonical)
             .with_context(|| format!("failed to inspect {}", canonical.display()))?;
-        if !metadata.is_file() {
+        if !meta.is_file() {
             bail!(
                 "refusing to delete {}: not a regular file",
                 canonical.display()
@@ -273,28 +218,51 @@ impl MemoryCatalog {
         Ok(canonical)
     }
 
-    fn validate(&self, path: &Path) -> Result<()> {
+    fn validate(&self, path: &Path) -> Result<PathBuf> {
         let canonical = path
             .canonicalize()
             .with_context(|| format!("failed to resolve memory file {}", path.display()))?;
-        let contained = self.roots.iter().any(|root| {
-            root.canonicalize()
-                .is_ok_and(|root| canonical.starts_with(root))
-        });
+        let contained = self
+            .roots
+            .iter()
+            .any(|r| r.canonicalize().is_ok_and(|cr| canonical.starts_with(cr)));
         if !contained {
             bail!(
                 "refusing to touch memory file {} outside provider-owned roots",
                 path.display()
             );
         }
-        Ok(())
+        Ok(canonical)
     }
 
     fn push_file(&mut self, provider: &str, scope: &str, name: &str, path: &Path) {
-        let Some(location) = self.register(path) else {
-            return;
-        };
-        let size_bytes = fs::metadata(path).map_or(0, |metadata| metadata.len());
+        if let Ok(meta) = fs::metadata(path)
+            && meta.is_file()
+        {
+            self.push_entry(provider, scope, name, path, meta.len());
+        }
+    }
+
+    fn push_entry(
+        &mut self,
+        provider: &str,
+        scope: &str,
+        name: &str,
+        path: &Path,
+        size_bytes: u64,
+    ) {
+        let root = path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        if !self.roots.contains(&root) {
+            self.roots.push(root);
+        }
+        let location = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or(".")
+            .to_owned();
         self.files.push(MemoryFile {
             name: name.to_owned(),
             provider: provider.to_owned(),
@@ -305,61 +273,32 @@ impl MemoryCatalog {
         });
     }
 
-    fn push_directory(
-        &mut self,
-        provider: &str,
-        scope: &str,
-        label: &str,
-        directory: &Path,
-        extensions: &[&str],
-    ) {
-        let Ok(entries) = fs::read_dir(directory) else {
+    fn push_directory(&mut self, provider: &str, scope: &str, label: &str, dir: &Path, ext: &str) {
+        let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         let mut files: Vec<_> = entries
-            .filter_map(std::result::Result::ok)
-            .filter(|entry| {
-                let path = entry.path();
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            extensions
-                                .iter()
-                                .any(|known| ext.eq_ignore_ascii_case(known))
-                        })
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                let is_file = match e.file_type() {
+                    Ok(ft) if !ft.is_symlink() => ft.is_file(),
+                    _ => p.is_file(),
+                };
+                (is_file
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case(ext)))
+                .then_some(p)
             })
-            .map(|entry| entry.path())
             .collect();
         files.sort();
-        for path in files {
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let name = format!("{label}/{file_name}");
-            self.push_file(provider, scope, &name, &path);
+        for p in files {
+            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                let sz = fs::metadata(&p).map_or(0, |m| m.len());
+                self.push_entry(provider, scope, &format!("{label}/{n}"), &p, sz);
+            }
         }
-    }
-
-    /// Track the provider-owned root for `path` and return its short location.
-    fn register(&mut self, path: &Path) -> Option<String> {
-        if !path.is_file() {
-            return None;
-        }
-        let root = path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        if !self.roots.contains(&root) {
-            self.roots.push(root);
-        }
-        Some(
-            path.parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|name| name.to_str())
-                .unwrap_or(".")
-                .to_owned(),
-        )
     }
 
     fn matching<'a>(
@@ -367,37 +306,10 @@ impl MemoryCatalog {
         provider: Option<&'a str>,
         scope: Option<&'a str>,
     ) -> impl Iterator<Item = &'a MemoryFile> {
-        self.files.iter().filter(move |file| {
-            provider.is_none_or(|value| file.provider.eq_ignore_ascii_case(value))
-                && scope.is_none_or(|value| file.scope.eq_ignore_ascii_case(value))
+        self.files.iter().filter(move |f| {
+            provider.is_none_or(|v| f.provider.eq_ignore_ascii_case(v))
+                && scope.is_none_or(|v| f.scope.eq_ignore_ascii_case(v))
         })
-    }
-}
-
-fn validate_filter(label: &str, value: Option<&str>, supported: &[&str]) -> Result<()> {
-    if let Some(value) = value
-        && !supported
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(value))
-    {
-        bail!(
-            "unsupported memory {label} `{value}`; use {}",
-            supported.join(", ")
-        );
-    }
-    Ok(())
-}
-
-/// Split an optional `provider:scope:name` selector.
-fn split_selector(name: &str) -> (String, Option<String>, Option<String>) {
-    let parts: Vec<&str> = name.split(':').collect();
-    match parts.as_slice() {
-        [provider, scope, name] => (
-            (*name).to_owned(),
-            Some((*provider).to_owned()),
-            Some((*scope).to_owned()),
-        ),
-        _ => (name.to_owned(), None, None),
     }
 }
 

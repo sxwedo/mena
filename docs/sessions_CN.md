@@ -13,6 +13,12 @@ mena ss --include-empty
 mena ss --include-subagents
 mena ss --json
 mena ss rename codex:019f... "重构 Session catalog"
+mena ss search "refactor" --limit 20
+mena ss inspect codex:019f... --all
+mena ss resume codex:019f...
+mena ss export codex:019f... --out session.md
+mena ss trash list
+mena ss trash restore codex:019f...
 mena ss --since-days 7
 mena ss --include-archived
 mena ss restore codex:019f...
@@ -20,9 +26,14 @@ mena ss relocate /old/project /new/project
 mena ss relocate /old/project /new/project --yes "<token>"
 ```
 
+为加快大型本地目录读取同时不把对话复制到 mena 数据库，`mena` 在
+`$XDG_CACHE_HOME/mena/sessions-v3.bin`（或平台缓存目录）维护一个有界二进制
+元数据与目录 mtime 缓存；未变化的 Provider 子目录会直接跳过重新解析，`mena ss search`
+也会跨工作线程并发扫描对话文件。
+
 `--provider` 支持 `claude`、`codex`、`cursor`、`gemini`、`goose`、`grok`、
-`opencode`、`pi` 和 `omp`；`goose` 没有本地 Session 目录，始终列出为空。
-`--limit` 必须大于等于 1。Cursor 和 Grok 中没有消息的草稿默认隐藏，传入
+`opencode`、`pi`、`omp` 和 `agy`；`goose` 没有本地 Session 目录，始终列出为空。
+`--limit` 必须大于等于 1。Cursor、Grok 与 Antigravity (`agy`) 中没有消息或步骤的草稿默认隐藏，传入
 `--include-empty` 后才会显示。Cursor 已归档的 Session 默认隐藏，传入
 `--include-archived` 后才会显示。`--since-days N` 只保留最近 N 天（每天 86400 秒）内更新过的 Session。
 
@@ -31,7 +42,8 @@ mena ss relocate /old/project /new/project --yes "<token>"
 因此隐藏的 SubAgent 不占用数量限制。
 
 识别依据是 Codex 的 `session_meta.payload.source.subagent`、OpenCode 的
-`parentID`、Cursor 的 `isSubagent`（原生列或 JSON header）。交互列表新增独立的
+`parentID`、Cursor 的 `isSubagent`（原生列或 JSON header），以及 Antigravity 的
+`parent_conversation_id` / `nesting_depth`。交互列表新增独立的
 `Type` 列，子会话显示 `[SubAgent]`，其他行显示 `-`；纯表格在标题前加标记。
 详情会在有记录时展示父 Session ID。Codex 的 fork 本身不代表
 SubAgent，不会根据标题或时间猜测类型。没有已识别标记的 Provider 继续保留原有行。
@@ -65,6 +77,7 @@ overlay 条目。
 | `Space` | 切换当前行的删除标记 |
 | `Enter` / `i` | 打开选中的 Session（或展开分组头） |
 | `t` | 重命名选中的 Session（Enter 保存，Esc 取消） |
+| `y` | 复制原生恢复命令到剪贴板 |
 | `r` | 使用 Provider 原生 CLI 恢复 |
 | `R` | 交接（handoff）给另一个已安装的 Agent |
 | `d`，再输入小写 `y` | 把选中的 Session，或所有已标记的 Session，移入 mena 回收站 |
@@ -100,6 +113,7 @@ Session 仍会拒绝删除；批量删除时受保护的 Session 会被跳过并
 | `n` / `N` | 搜索后跳转到下一个 / 上一个匹配 |
 | `c` / `x` | 按当前预览范围复制 / 导出 Markdown |
 | `t` | 重命名当前 Session 并返回列表 |
+| `y` | 复制原生恢复命令到剪贴板 |
 | `r` | 恢复当前 Session |
 | `R` | 交接（handoff）给另一个已安装的 Agent |
 | `Esc` / `q` | 返回列表 |
@@ -248,3 +262,28 @@ $GROK_HOME/sessions/<percent-encoded-cwd>/<session-id>/
 
 Token 只取文件里已经写死的 `turn_completed.usage` 字段。`costUsdTicks` 不会被
 换算成美元。
+
+## Antigravity (`agy`) Session
+
+Antigravity CLI 将会话索引保存在
+`~/.gemini/antigravity-cli/conversation_summaries.db`，各会话文件分布在：
+
+```text
+~/.gemini/antigravity-cli/
+  conversation_summaries.db
+  conversations/<session-id>.db
+  presence/<session-id>.lock
+  brain/<session-id>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}
+```
+
+`mena` 仅收录 CLI 会话（`app_data_dir = 'antigravity-cli'`），默认隐藏
+`step_count = 0` 的草稿（需传入 `--include-empty`），并根据
+`parent_conversation_id` / `nesting_depth > 0` 识别 SubAgent。详情优先在读取上限内
+解析 `transcript_full.jsonl`，提取 `<USER_REQUEST>` 用户原始输入并累加
+`PLANNER_RESPONSE` 中的持久化 Token（`input_tokens`、`cache_read_tokens`、
+`output_tokens`）。运行中进程关联支持打开的 `presence/<id>.lock`、`brain/<id>/...`
+、`conversations/<id>.db` 文件描述符以及 `--conversation` / `--resume` / `-r`
+参数；无法确认具体会话时按 fail-closed 保护整个 Provider。恢复命令为
+`agy --conversation <session-id>`；删除会将 `brain/<id>/`、`conversations/<id>.db*`、
+`presence/<id>.lock` 以及快照后的 `conversation_summaries` /
+`conversation_parents` 行移入 mena 回收站，支持通过 `mena ss restore` 完整还原。

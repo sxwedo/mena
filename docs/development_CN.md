@@ -10,27 +10,29 @@ main.rs
       ├── controller.rs      命令编排
       ├── continuation.rs    跨 Agent 导入与 handoff 策略
       ├── process.rs         Provider 识别与运行证据
-      ├── session.rs         Provider 无关模型与安全控制
+      ├── session.rs         Provider 无关模型、并发扫描与安全控制
+      │   ├── session/cache.rs   二进制元数据与目录 mtime 缓存（sessions-v3.bin）
+      │   ├── session/titles.rs  mena 独占的显示标题覆盖层
+      │   ├── session/trash.rs   回收站移入、列表与恢复
+      │   ├── session/relocate.rs Claude 项目目录迁移
       │   └── session/adapter.rs
       │       ├── storage.rs 原生布局与索引清理
-      │       └── detail.rs  对话记录归一化
-      ├── skill.rs           Skill 目录、唯一选择与读取范围
-      │   └── skill/adapter
-      │       ├── storage.rs 发现与目录读取
-      │       └── detail.rs  有界文本读取与 frontmatter 解析
+      │       ├── detail.rs  对话记录归一化
+      │       └── fork.rs    有界 Codex 原生分叉请求
+      ├── skill.rs           Skill 目录、唯一选择、frontmatter 与读取范围
+      ├── memory.rs          静态记忆与指令文件目录
       ├── mcp.rs             注册模型、目录与 probe gate
-      │   ├── adapter.rs     闭合的客户端配置发现 seam
-      │   │   ├── common.rs  归一化与脱敏
-      │   │   ├── edit.rs    来源定位与原生配置变更
-      │   │   ├── storage.rs 有界配置 I/O
-      │   │   ├── codex.rs / json_clients.rs / goose.rs
-      │   │   └── plugins.rs 已启用 Plugin 发现与路径范围
+      │   ├── adapter.rs     闭合客户端发现、脱敏与私有连接材料
+      │   ├── edit.rs        来源行定位与原生 TOML/JSON 开关及删除
       │   └── probe.rs       显式协议元数据发现
-      ├── tui
-      │   ├── agent_launcher
-      │   ├── mcp
-      │   ├── session
-      │   └── skill
+      ├── tui/
+      │   ├── mod.rs / shell.rs 统一四标签 TUI 宿主与后台工作循环
+      │   ├── widgets.rs     Calm Console 主题、通用表格与快捷键提示
+      │   ├── launcher.rs    交互式 Agent 与延续目标选择器
+      │   ├── session.rs     虚拟化 Session 浏览器与详情检查器
+      │   ├── skill.rs       Skill 树状浏览器与 Markdown 预览
+      │   ├── mcp.rs         分组 MCP 浏览器、开关/删除弹窗与 Probe 集成
+      │   └── memory.rs      记忆文件浏览器与预览
       ├── settings.rs
       ├── editor.rs          不经 Shell 的外部编辑器启动
       ├── export.rs / clipboard.rs / fs.rs
@@ -92,17 +94,16 @@ Shell 启动，退出后 TUI 通过 Catalog 刷新。TUI 不直接解析或写�
 
 ## 增加 MCP 客户端支持
 
-1. 扩展 `mcp/adapter.rs` 中的闭合发现序列。
-2. 原生解析放在单一职责 Adapter，并通过 `mcp/adapter/common.rs` 归一化。
-3. 保持可序列化 `McpRegistration` 与私有 `McpConnection` 分离，凭据值绝不能进入
+1. 在 `mcp/adapter.rs` 中扩展闭合发现序列与各格式辅助解析。
+2. 保持可序列化 `McpRegistration` 与私有 `McpConnection` 分离，凭据值绝不能进入
    公共模型。
-4. 为每种原生来源/scope、歧义、未知字段、脱敏、环境展开与错误 transport 增加
+3. 为每种原生来源/scope、歧义、未知字段、脱敏、环境展开与错误 transport 增加
    接口测试。
-5. Live transport 只能放进 `mcp/probe.rs`，并保持显式 opt-in、时间/数量/分页
+4. Live transport 只能放进 `mcp/probe.rs`，并保持显式 opt-in、时间/数量/分页
    上限、错误脱敏与零 Tool 调用。
-6. 若客户端来源可写，在 `mcp/adapter/edit.rs` 增加原生写回行为与接口测试；不得猜测
+5. 若客户端来源可写，在 `mcp/edit.rs` 增加原生写回行为与接口测试；不得猜测
    通用 enable 字段。
-7. 更新 [MCP 来源与元数据矩阵](mcp_CN.md)。
+6. 更新 [MCP 来源与元数据矩阵](mcp_CN.md)。
 
 ## 验证
 
@@ -119,7 +120,9 @@ mise run build
 ```
 
 `mise run verify` 包括格式检查、类型检查、全部测试、warnings denied 的 pedantic / 
-nursery Clippy，以及 warnings denied 的 rustdoc。
+nursery Clippy，以及 warnings denied 的 rustdoc。`Cargo.toml` 的 `[profile.release]`
+配置了 `lto = "thin"`、`codegen-units = 1` 与 `strip = "symbols"` 以减小体积并优化
+发布二进制性能。
 
 消息分叉通过 `session/adapter/fork.rs` 发起显式、限时的 Codex 原生请求，
 先检查本机 schema 是否支持 `lastTurnId`；其他消息通过 `continuation.rs` 的历史前缀

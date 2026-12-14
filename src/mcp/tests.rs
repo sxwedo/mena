@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use super::{McpCatalog, McpTransport, McpValueSource};
 
 #[test]
-fn basic_edit_updates_only_the_selected_codex_registration() -> Result<()> {
+fn toggle_enabled_updates_only_the_selected_codex_registration() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".codex"))?;
     let path = home.path().join(".codex/config.toml");
@@ -35,19 +35,11 @@ command = "other-server"
         .iter()
         .find(|registration| registration.name == "docs")
         .expect("docs registration");
-    let updated = catalog.update_basic_config(
-        registration,
-        &super::McpConfigPatch {
-            command: Some(Some("bunx".to_owned())),
-            args: Some(vec!["@example/docs@latest".to_owned()]),
-            cwd: Some(None),
-            ..super::McpConfigPatch::default()
-        },
-    )?;
+    let disabled = catalog.toggle_enabled(registration)?;
+    assert!(!disabled.enabled);
 
-    assert_eq!(updated.command.as_deref(), Some("bunx"));
-    assert_eq!(updated.args, ["@example/docs@latest"]);
-    assert_eq!(updated.cwd, None);
+    let re_enabled = catalog.toggle_enabled(&disabled)?;
+    assert!(re_enabled.enabled);
 
     let content = fs::read_to_string(path)?;
     assert!(content.contains("# keep this file comment"));
@@ -203,7 +195,7 @@ fn source_line_falls_back_to_start_when_an_external_edit_is_temporarily_invalid(
 }
 
 #[test]
-fn empty_basic_edit_patch_rediscovers_external_changes() -> Result<()> {
+fn toggle_enabled_rediscovers_external_changes_before_writing() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".codex"))?;
     let path = home.path().join(".codex/config.toml");
@@ -224,17 +216,19 @@ command = "old-server"
         &path,
         r#"[mcp_servers.docs]
 command = "new-server"
+enabled = false
 "#,
     )?;
 
-    let refreshed = catalog.update_basic_config(registration, &super::McpConfigPatch::default())?;
+    let refreshed = catalog.toggle_enabled(registration)?;
 
     assert_eq!(refreshed.command.as_deref(), Some("new-server"));
+    assert!(refreshed.enabled);
     Ok(())
 }
 
 #[test]
-fn basic_edit_preserves_unrelated_json_configuration() -> Result<()> {
+fn toggle_enabled_preserves_unrelated_json_configuration() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".cursor"))?;
     let path = home.path().join(".cursor/mcp.json");
@@ -262,22 +256,15 @@ fn basic_edit_preserves_unrelated_json_configuration() -> Result<()> {
         .iter()
         .find(|registration| registration.selector == "cursor:user:docs")
         .expect("docs registration");
-    let updated = catalog.update_basic_config(
-        registration,
-        &super::McpConfigPatch {
-            command: Some(Some("bunx".to_owned())),
-            args: Some(vec!["@example/docs@latest".to_owned()]),
-            cwd: Some(None),
-            ..super::McpConfigPatch::default()
-        },
-    )?;
+    let updated = catalog.toggle_enabled(registration)?;
 
-    assert_eq!(updated.command.as_deref(), Some("bunx"));
-    assert_eq!(updated.args, ["@example/docs@latest"]);
-    assert_eq!(updated.cwd, None);
+    assert!(!updated.enabled);
+    assert_eq!(updated.command.as_deref(), Some("npx"));
+    assert_eq!(updated.args, ["old"]);
 
     let content: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     assert_eq!(content["theme"], "keep-root-setting");
+    assert_eq!(content["mcpServers"]["docs"]["enabled"], false);
     assert_eq!(
         content["mcpServers"]["docs"]["env"]["API_TOKEN"],
         "keep-secret"
@@ -288,7 +275,7 @@ fn basic_edit_preserves_unrelated_json_configuration() -> Result<()> {
 }
 
 #[test]
-fn basic_edit_uses_opencode_native_command_array() -> Result<()> {
+fn toggle_enabled_uses_opencode_native_disabled_flag() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".config/opencode"))?;
     let path = home.path().join(".config/opencode/opencode.json");
@@ -314,23 +301,15 @@ fn basic_edit_uses_opencode_native_command_array() -> Result<()> {
         .iter()
         .find(|registration| registration.selector == "opencode:user:docs")
         .expect("docs registration");
-    let updated = catalog.update_basic_config(
-        registration,
-        &super::McpConfigPatch {
-            enabled: Some(false),
-            command: Some(Some("bunx".to_owned())),
-            args: Some(vec!["new-package".to_owned(), "--stdio".to_owned()]),
-            ..super::McpConfigPatch::default()
-        },
-    )?;
+    let updated = catalog.toggle_enabled(registration)?;
 
     assert!(!updated.enabled);
-    assert_eq!(updated.command.as_deref(), Some("bunx"));
-    assert_eq!(updated.args, ["new-package", "--stdio"]);
+    assert_eq!(updated.command.as_deref(), Some("npx"));
+    assert_eq!(updated.args, ["-y", "old-package"]);
     let content: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     assert_eq!(
         content["mcp"]["servers"]["docs"]["command"],
-        serde_json::json!(["bunx", "new-package", "--stdio"])
+        serde_json::json!(["npx", "-y", "old-package"])
     );
     assert_eq!(content["mcp"]["servers"]["docs"]["disabled"], true);
     assert_eq!(
@@ -341,7 +320,7 @@ fn basic_edit_uses_opencode_native_command_array() -> Result<()> {
 }
 
 #[test]
-fn basic_edit_targets_the_nearest_claude_local_project() -> Result<()> {
+fn toggle_enabled_targets_the_nearest_claude_local_project() -> Result<()> {
     let home = tempdir()?;
     let project = home.path().join("work/project");
     let nested = project.join("nested/current");
@@ -371,30 +350,29 @@ fn basic_edit_targets_the_nearest_claude_local_project() -> Result<()> {
         .expect("local docs registration");
     assert_eq!(registration.command.as_deref(), Some("nested-server"));
 
-    let updated = catalog.update_basic_config(
-        registration,
-        &super::McpConfigPatch {
-            command: Some(Some("updated-nested-server".to_owned())),
-            ..super::McpConfigPatch::default()
-        },
-    )?;
-    assert_eq!(updated.command.as_deref(), Some("updated-nested-server"));
+    let updated = catalog.toggle_enabled(registration)?;
+    assert!(!updated.enabled);
 
     let content: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     assert_eq!(
         content["projects"][project.to_string_lossy().as_ref()]["mcpServers"]["docs"]["command"],
         "parent-server"
     );
+    assert!(
+        content["projects"][project.to_string_lossy().as_ref()]["mcpServers"]["docs"]
+            .get("enabled")
+            .is_none()
+    );
     assert_eq!(
         content["projects"][project.join("nested").to_string_lossy().as_ref()]["mcpServers"]["docs"]
-            ["command"],
-        "updated-nested-server"
+            ["enabled"],
+        false
     );
     Ok(())
 }
 
 #[test]
-fn basic_edit_updates_omp_native_enabled_lists() -> Result<()> {
+fn toggle_enabled_updates_omp_native_enabled_lists() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".omp/agent"))?;
     let path = home.path().join(".omp/agent/mcp.json");
@@ -413,13 +391,7 @@ fn basic_edit_updates_omp_native_enabled_lists() -> Result<()> {
         .iter()
         .find(|registration| registration.selector == "omp:user:docs")
         .expect("OMP docs registration");
-    let updated = catalog.update_basic_config(
-        registration,
-        &super::McpConfigPatch {
-            enabled: Some(false),
-            ..super::McpConfigPatch::default()
-        },
-    )?;
+    let updated = catalog.toggle_enabled(registration)?;
 
     assert!(!updated.enabled);
     let content: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
@@ -432,7 +404,7 @@ fn basic_edit_updates_omp_native_enabled_lists() -> Result<()> {
 }
 
 #[test]
-fn basic_edit_updates_gemini_allowed_and_excluded_policy() -> Result<()> {
+fn toggle_enabled_updates_gemini_allowed_and_excluded_policy() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".gemini"))?;
     let path = home.path().join(".gemini/settings.json");
@@ -456,25 +428,13 @@ fn basic_edit_updates_gemini_allowed_and_excluded_policy() -> Result<()> {
         .iter()
         .find(|registration| registration.selector == "gemini:user:docs")
         .expect("Gemini docs registration");
-    let disabled = catalog.update_basic_config(
-        registration,
-        &super::McpConfigPatch {
-            enabled: Some(false),
-            ..super::McpConfigPatch::default()
-        },
-    )?;
+    let disabled = catalog.toggle_enabled(registration)?;
     assert!(!disabled.enabled);
     let content: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
     assert_eq!(content["mcp"]["allowed"], serde_json::json!(["docs"]));
     assert_eq!(content["mcp"]["excluded"], serde_json::json!(["docs"]));
 
-    let enabled = catalog.update_basic_config(
-        &disabled,
-        &super::McpConfigPatch {
-            enabled: Some(true),
-            ..super::McpConfigPatch::default()
-        },
-    )?;
+    let enabled = catalog.toggle_enabled(&disabled)?;
     assert!(enabled.enabled);
     let content: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     assert_eq!(content["mcp"]["allowed"], serde_json::json!(["docs"]));
@@ -483,7 +443,7 @@ fn basic_edit_updates_gemini_allowed_and_excluded_policy() -> Result<()> {
 }
 
 #[test]
-fn basic_edit_refuses_jsonc_without_rewriting_comments() -> Result<()> {
+fn toggle_enabled_refuses_jsonc_without_rewriting_comments() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".config/opencode"))?;
     let path = home.path().join(".config/opencode/opencode.jsonc");
@@ -505,13 +465,7 @@ fn basic_edit_refuses_jsonc_without_rewriting_comments() -> Result<()> {
         .find(|registration| registration.selector == "opencode:user:docs")
         .expect("OpenCode docs registration");
     let error = catalog
-        .update_basic_config(
-            registration,
-            &super::McpConfigPatch {
-                command: Some(Some("new-server".to_owned())),
-                ..super::McpConfigPatch::default()
-            },
-        )
+        .toggle_enabled(registration)
         .expect_err("JSONC must require the external editor");
 
     assert!(error.to_string().contains("press `o`"));
@@ -520,7 +474,7 @@ fn basic_edit_refuses_jsonc_without_rewriting_comments() -> Result<()> {
 }
 
 #[test]
-fn basic_edit_never_writes_redaction_placeholders_over_secrets() -> Result<()> {
+fn toggle_enabled_preserves_secret_arguments_on_disk() -> Result<()> {
     let home = tempdir()?;
     fs::create_dir_all(home.path().join(".codex"))?;
     let path = home.path().join(".codex/config.toml");
@@ -542,18 +496,55 @@ args = ["--api-key", "literal-secret"]
             .iter()
             .any(|argument| argument == "<redacted>")
     );
-    let error = catalog
-        .update_basic_config(
-            registration,
-            &super::McpConfigPatch {
-                args: Some(registration.args.clone()),
-                ..super::McpConfigPatch::default()
-            },
-        )
-        .expect_err("redacted values must never be persisted");
+    let updated = catalog.toggle_enabled(registration)?;
+    assert!(!updated.enabled);
+    assert!(updated.args.iter().any(|argument| argument == "<redacted>"));
 
-    assert!(error.to_string().contains("still contains `<redacted>`"));
-    assert_eq!(fs::read_to_string(path)?, original);
+    let on_disk = fs::read_to_string(path)?;
+    assert!(!on_disk.contains("<redacted>"));
+    assert!(on_disk.contains("literal-secret"));
+    assert!(on_disk.contains("enabled = false"));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn classifies_environment_references_without_treating_them_as_literals() -> Result<()> {
+    let home = tempdir()?;
+    fs::create_dir_all(home.path().join(".claude"))?;
+    fs::write(
+        home.path().join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "envtest": {
+      "command": "server",
+      "env": {
+        "BARE": "$API_KEY",
+        "BRACED": "${API_TOKEN}",
+        "DEFAULTED": "${SECRET:-fallback}",
+        "OPENCODE_STYLE": "{env:OC_KEY}",
+        "LITERAL_SAFE": "plain-value"
+      }
+    }
+  }
+}"#,
+    )?;
+    let catalog = McpCatalog::scan(Some(home.path()), None)?;
+    let reg = catalog.registrations().first().expect("envtest");
+    let source_of = |name: &str| {
+        reg.environment
+            .iter()
+            .find(|b| b.name == name)
+            .map(|b| b.source)
+    };
+    assert_eq!(source_of("BARE"), Some(McpValueSource::Environment));
+    assert_eq!(source_of("BRACED"), Some(McpValueSource::Environment));
+    assert_eq!(source_of("DEFAULTED"), Some(McpValueSource::Environment));
+    assert_eq!(
+        source_of("OPENCODE_STYLE"),
+        Some(McpValueSource::Environment)
+    );
+    assert_eq!(source_of("LITERAL_SAFE"), Some(McpValueSource::Literal));
     Ok(())
 }
 

@@ -10,16 +10,21 @@ controlling developer-agent processes and their native persisted sessions.
 The user-facing command is `mena`:
 
 ```sh
+mena                               # unified 4-tab TUI (help on non-TTY)
+mena doctor [--json]               # concurrent environment health check
 mena agent [provider] [--fresh] [--resume] [--session <id>]
 mena ag [provider]
 mena ps [--json] [--verbose]
 mena sessions
 mena ss rename <target> <title>
+mena ss search <query> [--limit N] [--json]
+mena ss inspect|resume|export <target>
+mena ss trash list|restore
 mena skills [--provider <name>] [--scope <scope>]
 mena skills inspect <name>
 mena mcp [--provider <client>] [--scope <scope>] [--source <path>] [--json]
 mena mcp inspect <name> [--probe] [--timeout <seconds>] [--json]
-mena mcp open <name>
+mena mcp open|toggle <name>
 mena memories [--provider <name>] [--scope <scope>] [--json]
 mena ms inspect|open|delete <name>
 mena config init
@@ -52,30 +57,31 @@ main.rs
       ├── controller.rs
       ├── process.rs
       ├── session.rs
-      │   ├── session/adapter.rs
-      │   │   ├── detail.rs
-      │   │   └── storage.rs
-      │   └── session/titles.rs
-      ├── skill.rs
-      │   └── skill/adapter.rs
+      │   ├── session/cache.rs
+      │   ├── session/titles.rs
+      │   ├── session/trash.rs
+      │   ├── session/relocate.rs
+      │   └── session/adapter.rs
       │       ├── detail.rs
+      │       ├── fork.rs
       │       └── storage.rs
+      ├── skill.rs
       ├── memory.rs
       ├── mcp.rs
       │   ├── adapter.rs
-      │   │   ├── common.rs
-      │   │   ├── storage.rs
-      │   │   ├── codex.rs
-      │   │   ├── json_clients.rs
-      │   │   ├── goose.rs
-      │   │   └── plugins.rs
+      │   ├── edit.rs
       │   └── probe.rs
       ├── tui/
-      │   ├── agent_launcher/
-      │   ├── mcp/
-      │   ├── session/
-      │   └── skill/
+      │   ├── mod.rs
+      │   ├── shell.rs
+      │   ├── widgets.rs
+      │   ├── launcher.rs
+      │   ├── mcp.rs
+      │   ├── session.rs
+      │   ├── skill.rs
+      │   └── memory.rs
       ├── view.rs
+      ├── export.rs
       ├── settings.rs
       ├── fs.rs
       └── ui.rs
@@ -97,7 +103,7 @@ main.rs
   handling, redacted public metadata, source location, safe configuration
   mutations, and the explicit live-probe gate. `mcp/adapter.rs` is the closed
   client-config seam; raw connection values stay private.
-  `mcp/adapter/edit.rs` owns native configuration updates and deletion.
+  `mcp/edit.rs` owns native configuration updates and deletion.
   `mcp/probe.rs` alone may start stdio or contact
   Streamable HTTP, and only after `--probe` or an explicit `p` action in the
   MCP browser.
@@ -178,13 +184,13 @@ from another application.
   merely to add another built-in provider.
 - Add process recognition in `process.rs`; keep desktop helper processes from
   matching command-line agents.
-- Add Skill storage behavior through `skill.rs` and `skill/adapter/`; do not
-  introduce direct filesystem reads into `tui/skill/`.
+- Add Skill storage behavior through `skill.rs`; do not
+  introduce direct filesystem reads into `tui/skill.rs`.
 - Add MCP client formats through `mcp/adapter.rs`, normalize in focused
-  adapters, and add interface fixtures for source/scope discovery, ambiguity,
+  helpers, and add interface fixtures for source/scope discovery, ambiguity,
   redaction, environment expansion, plugin containment, and probe paths.
 - Keep MCP TUI probing and configuration editing behind `McpCatalog`; do not
-  expose private connections or provider-native write logic to `tui/mcp/`.
+  expose private connections or provider-native write logic to `tui/mcp.rs`.
   Probe results must remain keyed to their originating registration.
 - Preserve saved-session selectors (`provider:session-id`) and JSON field names
   unless making an explicitly versioned breaking change.

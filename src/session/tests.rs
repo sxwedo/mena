@@ -2149,8 +2149,6 @@ fn live_agent(
             cwd: Some(PathBuf::from(cwd)),
             started_at,
             run_time: 1,
-            cpu_percent: 0.0,
-            memory_bytes: 1,
             status: "running".to_owned(),
         },
     }
@@ -2578,21 +2576,26 @@ fn codex_native_fork_points_exist_only_at_completed_turn_ends() {
 
 #[test]
 fn transcript_search_yields_between_blocks_and_matches_across_the_boundary() {
-    use super::{TranscriptSearch, TranscriptSearchStep};
+    use super::{SearchEvent, spawn_transcript_search};
     let temp = tempdir().expect("directory");
     let path = temp.path().join("large.jsonl");
     let mut bytes = vec![b'a'; 64 * 1024 - 3];
     bytes.extend_from_slice(b"boundary-needle");
     fs::write(&path, bytes).expect("transcript");
-    let mut search = TranscriptSearch::open(&path, "boundary-needle").expect("search");
-    assert_eq!(
-        search.step().expect("first block"),
-        TranscriptSearchStep::Pending
+    let bg = spawn_transcript_search(
+        vec![("codex:large".into(), path)],
+        "boundary-needle".into(),
+        10,
     );
-    let TranscriptSearchStep::Complete(Some(snippet)) = search.step().expect("second block") else {
-        panic!("missing match");
-    };
-    assert!(snippet.contains("boundary-needle"));
+    let mut snippet = None;
+    for ev in &bg.rx {
+        match ev {
+            SearchEvent::Hit(hit) => snippet = Some(hit.snippet),
+            SearchEvent::Done => break,
+            SearchEvent::Scanned { .. } => {}
+        }
+    }
+    assert!(snippet.expect("missing match").contains("boundary-needle"));
 }
 
 #[test]
@@ -2629,4 +2632,524 @@ fn cursor_restore_conflict_keeps_current_data_and_the_trash_entry() {
             .expect("trash retained")
             .any(|entry| entry.expect("entry").path().join("session.json").is_file())
     );
+}
+
+#[test]
+fn session_cache_roundtrips_and_invalidates_on_file_dir_wal_and_corrupt_bytes() {
+    use super::cache::{
+        CacheDelta, CachedDirEntry, CachedFileEntry, CachedSessionFields, CursorCacheKey,
+        SessionCache, sqlite_fingerprint,
+    };
+
+    let temp = tempdir().expect("temp");
+    let cache_path = temp.path().join("cache/sessions.bin");
+    let session_dir = temp.path().join("sessions/proj");
+    fs::create_dir_all(&session_dir).expect("mkdir");
+    let file_path = session_dir.join("a.jsonl");
+    fs::write(&file_path, b"{}").expect("file");
+    let dir_meta = fs::metadata(&session_dir).expect("dir meta");
+    let file_meta = fs::metadata(&file_path).expect("file meta");
+    let (s, ns, sz) = super::cache::file_mtime_parts(&file_meta);
+    let db_path = temp.path().join("state.vscdb");
+    fs::write(&db_path, b"sqlite-main").expect("db");
+    let wal_path = temp.path().join("state.vscdb-wal");
+    fs::write(&wal_path, b"wal-v1").expect("wal");
+    let fp1 = sqlite_fingerprint(&db_path).expect("fp1");
+
+    let mut cache = SessionCache::default();
+    let mut delta = CacheDelta::default();
+    delta.files.push((
+        file_path.clone(),
+        CachedFileEntry {
+            mtime_secs: s,
+            mtime_nanos: ns,
+            size: sz,
+            session: Some(CachedSessionFields {
+                id: "s1".into(),
+                title: Some("Hello".into()),
+                project: Some(PathBuf::from("/work")),
+                started_at: Some("2026-01-01T00:00:00Z".into()),
+                updated_at: s,
+                is_subagent: false,
+                parent_session_id: None,
+            }),
+        },
+    ));
+    delta.dirs.push((
+        session_dir.clone(),
+        CachedDirEntry {
+            mtime_ns: super::cache::mtime_ns(&dir_meta),
+            subdirs: Vec::new(),
+            files: vec![PathBuf::from("a.jsonl")],
+        },
+    ));
+    delta.cursor_dbs.push((
+        CursorCacheKey {
+            fp: fp1.clone(),
+            include_empty: false,
+            include_archived: false,
+        },
+        Vec::new(),
+    ));
+    cache.apply_delta(delta);
+    cache.save_if_dirty(&cache_path);
+
+    let reloaded = SessionCache::load(&cache_path);
+    assert!(reloaded.files.contains_key(&file_path));
+    assert!(reloaded.dirs.contains_key(&session_dir));
+    assert!(reloaded.cursor_dbs.contains_key(&CursorCacheKey {
+        fp: fp1.clone(),
+        include_empty: false,
+        include_archived: false,
+    }));
+
+    // File size change invalidates entry match.
+    fs::write(&file_path, b"{\"changed\":true}").expect("rewrite");
+    let meta2 = fs::metadata(&file_path).expect("meta2");
+    let (s2, ns2, sz2) = super::cache::file_mtime_parts(&meta2);
+    let cached = reloaded.files.get(&file_path).expect("entry");
+    assert_ne!(
+        (cached.mtime_secs, cached.mtime_nanos, cached.size),
+        (s2, ns2, sz2)
+    );
+
+    // Directory change invalidates dir mtime match or detects new file.
+    let dir_hit = reloaded.dirs.get(&session_dir).expect("dir");
+    assert_eq!(dir_hit.files, vec![PathBuf::from("a.jsonl")]);
+
+    // WAL size change invalidates SqliteFingerprint.
+    fs::write(&wal_path, b"wal-v2-longer").expect("wal2");
+    let fp2 = sqlite_fingerprint(&db_path).expect("fp2");
+    assert_ne!(fp1, fp2);
+
+    // Corrupt cache recovers cleanly to default.
+    fs::write(&cache_path, b"CORRUPT").expect("corrupt");
+    let recovered = SessionCache::load(&cache_path);
+    assert!(recovered.files.is_empty());
+    assert!(recovered.dirs.is_empty());
+}
+
+#[test]
+fn search_transcripts_runs_in_parallel_and_respects_case_and_limit() {
+    let temp = tempdir().expect("home");
+    for (id, body) in [
+        (
+            "one",
+            "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Alpha Needle Here\"}",
+        ),
+        (
+            "two",
+            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"no match\"}",
+        ),
+        (
+            "three",
+            "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Second NEEDLE Match\"}",
+        ),
+    ] {
+        write(
+            &temp.path().join(format!(".codex/sessions/{id}.jsonl")),
+            &format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/work\"}}}}\n{body}\n"
+            ),
+        );
+    }
+    let catalog = SessionCatalog::scan(temp.path()).expect("scan");
+    let all = catalog.search_transcripts("needle", 10);
+    assert_eq!(all.len(), 2);
+    let limited = catalog.search_transcripts("needle", 1);
+    assert_eq!(limited.len(), 1);
+}
+
+fn init_agy_fixture_db(home: &std::path::Path) -> std::path::PathBuf {
+    let cli = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&cli).expect("agy dir");
+    let db = cli.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&db).expect("open agy db");
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time DATETIME NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            app_data_dir TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE conversation_parents (
+            conversation_id TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL
+        );",
+    )
+    .expect("agy schema");
+    db
+}
+
+#[test]
+fn agy_discovers_cli_sessions_filters_ide_rows_hides_empty_drafts_and_tags_subagents() {
+    let temp = tempdir().expect("home");
+    let home = temp.path();
+    let db = init_agy_fixture_db(home);
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    let main_id = "019f0000-0000-7000-8000-000000000001";
+    let sub_id = "019f0000-0000-7000-8000-000000000002";
+    let draft_id = "019f0000-0000-7000-8000-000000000003";
+    let ide_id = "019f0000-0000-7000-8000-000000000004";
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'','Fix %20Parser',8,'2026-12-14 00:14:27.888668+00:00','[\"file:///work/repo%20one\"]','','','','','',0,'antigravity-cli')",
+        [main_id],
+    ).expect("main");
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'','',12,'2026-12-14 00:15:00+00:00','[\"file:///work/repo%20one\"]','','','','',?2,1,'antigravity-cli')",
+        [sub_id, main_id],
+    ).expect("sub");
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Empty draft','',0,'2026-12-14 00:10:00+00:00','','','','','','',0,'antigravity-cli')",
+        [draft_id],
+    ).expect("draft");
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'IDE Only','hi',4,'2026-12-14 00:12:00+00:00','','','','','','',0,'antigravity')",
+        [ide_id],
+    ).expect("ide");
+    write(
+        &home
+            .join(".gemini/antigravity-cli/brain")
+            .join(main_id)
+            .join(".system_generated/logs/transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nhello\\n</USER_REQUEST>\"}\n",
+    );
+    write(
+        &home
+            .join(".gemini/antigravity-cli/conversations")
+            .join(format!("{main_id}.db")),
+        "sqlite-placeholder",
+    );
+
+    let default_cat =
+        SessionCatalog::scan_provider(home, Some(&AgentKind::Antigravity), false, false)
+            .expect("scan default");
+    assert_eq!(default_cat.sessions().len(), 2);
+    let main = default_cat.resolve(Some("agy"), main_id).expect("main");
+    assert_eq!(main.id, main_id);
+    assert_eq!(main.title.as_deref(), Some("Fix %20Parser"));
+    assert_eq!(main.project, Some(PathBuf::from("/work/repo one")));
+    assert_eq!(main.updated_at, 1_797_207_267);
+    assert!(!main.is_subagent);
+    assert!(
+        main.related_paths.contains(
+            &home
+                .join(".gemini/antigravity-cli/conversations")
+                .join(format!("{main_id}.db"))
+        )
+    );
+    let sub = default_cat.resolve(Some("agy"), sub_id).expect("sub");
+    assert!(sub.is_subagent);
+    assert_eq!(sub.parent_session_id.as_deref(), Some(main_id));
+
+    let full_cat = SessionCatalog::scan(home).expect("default full scan");
+    assert!(full_cat.sessions().iter().all(|s| s.id != ide_id));
+    let expanded = SessionCatalog::scan_provider_with_options(
+        home,
+        Some(&AgentKind::Antigravity),
+        true,
+        false,
+        None,
+    )
+    .expect("scan include_empty");
+    assert!(expanded.sessions().iter().any(|s| s.id == draft_id));
+    assert!(expanded.sessions().iter().all(|s| s.id != ide_id));
+}
+
+#[test]
+fn agy_identifies_subagents_when_included_and_parses_full_transcript_details() {
+    let temp = tempdir().expect("home");
+    let home = temp.path();
+    let db = init_agy_fixture_db(home);
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    let main_id = "019f0000-0000-7000-8000-000000000011";
+    let sub_id = "019f0000-0000-7000-8000-000000000012";
+    let draft_db_id = "019f0000-0000-7000-8000-000000000013";
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'AGY Detail','',5,'2026-12-14 00:00:00Z','[\"file:///work/app\"]','','','','','',0,'antigravity-cli')",
+        [main_id],
+    ).expect("main");
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Sub','',2,'2026-12-14 00:01:00Z','[\"file:///work/app\"]','','','','',?2,1,'antigravity-cli')",
+        [sub_id, main_id],
+    ).expect("sub");
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'DB Only','',1,'2026-12-14 00:02:00Z','','','','','','',0,'antigravity-cli')",
+        [draft_db_id],
+    ).expect("draft db");
+
+    let logs = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(main_id)
+        .join(".system_generated/logs");
+    write(
+        &logs.join("transcript.jsonl"),
+        "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-14T00:00:00Z\",\"content\":\"<USER_REQUEST>\\ntruncated\\n</USER_REQUEST>\"}\n",
+    );
+    write(
+        &logs.join("transcript_full.jsonl"),
+        &[
+            r#"{"type":"SYSTEM_MESSAGE","created_at":"2026-12-14T00:00:00Z","content":"System note"}"#,
+            r#"{"type":"USER_INPUT","created_at":"2026-12-14T00:00:01Z","content":"<USER_REQUEST>\n  hello agy  \n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignore\n</ADDITIONAL_METADATA>"}"#,
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-14T00:00:02Z","model":"gemini-4-neon-xhigh","input_tokens":100,"cache_read_tokens":50,"output_tokens":25,"content":"Inspecting now","tool_calls":[{"name":"read_file","args":{"Path":"src/lib.rs"}}]}"#,
+            r#"{"type":"GENERIC","created_at":"2026-12-14T00:00:03Z","content":"file contents"}"#,
+            r#"{"type":"ERROR_MESSAGE","created_at":"2026-12-14T00:00:04Z","error":"API hiccup"}"#,
+        ]
+        .join("\n"),
+    );
+    write(
+        &home
+            .join(".gemini/antigravity-cli/conversations")
+            .join(format!("{draft_db_id}.db")),
+        "SQLite format 3",
+    );
+
+    // Check internal subagent fields via resolve + detail parsing
+    let catalog = SessionCatalog::scan_provider(home, Some(&AgentKind::Antigravity), false, false)
+        .expect("scan");
+    let main = catalog.resolve(Some("agy"), main_id).expect("main");
+    let detail = catalog.detail(main).expect("detail");
+    assert_eq!(detail.session.tokens, Some(175));
+    assert_eq!(detail.session.cost_usd, None);
+    assert_eq!(detail.messages.len(), 6);
+    assert_eq!(detail.messages[0].kind, SessionMessageKind::System);
+    assert_eq!(detail.messages[1].kind, SessionMessageKind::User);
+    assert_eq!(detail.messages[1].content, "hello agy");
+    assert_eq!(detail.messages[2].kind, SessionMessageKind::Assistant);
+    assert_eq!(
+        detail.messages[2].model.as_deref(),
+        Some("gemini-4-neon-xhigh")
+    );
+    assert_eq!(detail.messages[2].content, "Inspecting now");
+    assert_eq!(
+        detail.messages[2]
+            .metrics
+            .response
+            .as_ref()
+            .expect("resp")
+            .tokens
+            .total,
+        Some(175)
+    );
+    assert_eq!(detail.messages[3].kind, SessionMessageKind::ToolCall);
+    assert_eq!(detail.messages[4].kind, SessionMessageKind::ToolResult);
+    assert_eq!(detail.messages[5].kind, SessionMessageKind::Error);
+    assert_eq!(detail.messages[5].content, "API hiccup");
+
+    let db_only = catalog.resolve(Some("agy"), draft_db_id).expect("db only");
+    assert!(
+        catalog
+            .detail(db_only)
+            .expect("empty db detail")
+            .messages
+            .is_empty()
+    );
+    let sub = catalog.resolve(Some("agy"), sub_id).expect("sub row");
+    assert!(sub.is_subagent);
+    assert_eq!(sub.parent_session_id.as_deref(), Some(main_id));
+}
+
+#[test]
+fn agy_live_protection_associates_resume_arg_and_fails_closed_when_unconfirmed() {
+    let temp = tempdir().expect("home");
+    let home = temp.path();
+    let db = init_agy_fixture_db(home);
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    let a = "019f0000-0000-7000-8000-000000000021";
+    let b = "019f0000-0000-7000-8000-000000000022";
+    for id in [a, b] {
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,'Session','',3,'2026-12-14 00:00:00Z','[\"file:///work/app\"]','','','','','',0,'antigravity-cli')",
+            [id],
+        ).expect("row");
+    }
+    let catalog = SessionCatalog::scan(home).expect("scan");
+
+    let resumed = live_agent(
+        AgentKind::Antigravity,
+        42,
+        &["agy", "--conversation", a],
+        "/work/app",
+        100,
+    );
+    // Launch argv (`--conversation`) is not exact runtime evidence; protection fails closed.
+    assert_eq!(
+        catalog.association_for_process(&resumed).expect("assoc"),
+        AssociationDecision::ProtectProvider
+    );
+    let prot_exact = catalog
+        .protection(std::slice::from_ref(&resumed))
+        .expect("protect provider");
+    assert!(prot_exact.exact_active_targets.is_empty());
+    assert_eq!(
+        prot_exact.protected_targets,
+        std::collections::BTreeSet::from([format!("agy:{a}"), format!("agy:{b}")])
+    );
+
+    let ambiguous = live_agent(
+        AgentKind::Antigravity,
+        43,
+        &["agy", "--dangerously-skip-permissions"],
+        "/work/app",
+        100,
+    );
+    assert_eq!(
+        catalog.association_for_process(&ambiguous).expect("assoc"),
+        AssociationDecision::ProtectProvider
+    );
+    let prot_all = catalog
+        .protection(std::slice::from_ref(&ambiguous))
+        .expect("fail closed");
+    assert!(prot_all.exact_active_targets.is_empty());
+    assert_eq!(
+        prot_all.protected_targets,
+        std::collections::BTreeSet::from([format!("agy:{a}"), format!("agy:{b}")])
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn agy_open_presence_lock_is_exact_active_evidence() {
+    let temp = tempdir().expect("home");
+    let home = temp.path();
+    let db = init_agy_fixture_db(home);
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    let id = "019f0000-0000-7000-8000-000000000031";
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Locked','',3,'2026-12-14 00:00:00Z','','','','','','',0,'antigravity-cli')",
+        [id],
+    ).expect("row");
+    let lock = home
+        .join(".gemini/antigravity-cli/presence")
+        .join(format!("{id}.lock"));
+    write(&lock, "");
+    let _held = fs::File::open(&lock).expect("open lock");
+
+    let catalog = SessionCatalog::scan(home).expect("scan");
+    let agent = live_agent(
+        AgentKind::Antigravity,
+        std::process::id(),
+        &["agy", "--dangerously-skip-permissions"],
+        "/work/app",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("now")
+            .as_secs(),
+    );
+    let AssociationDecision::Exact { session, evidence } =
+        catalog.association_for_process(&agent).expect("associate")
+    else {
+        panic!("open presence lock must identify exact agy session");
+    };
+    assert_eq!(session.id, id);
+    assert_eq!(evidence, AssociationEvidence::OpenSessionFile);
+}
+
+#[test]
+fn agy_deletes_session_artifacts_and_restores_roundtrip() {
+    let temp = tempdir().expect("home");
+    let home = temp.path();
+    let db = init_agy_fixture_db(home);
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    let target_id = "019f0000-0000-7000-8000-000000000041";
+    let keep_id = "019f0000-0000-7000-8000-000000000042";
+    for pair in [[target_id, "Delete AGY"], [keep_id, "Keep AGY"]] {
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,?2,'',3,'2026-12-14 00:00:00Z','','','','','','',0,'antigravity-cli')",
+            pair,
+        ).expect("summary");
+    }
+    conn.execute(
+        "INSERT INTO conversation_parents VALUES (?1, ?2)",
+        [target_id, keep_id],
+    )
+    .expect("parent");
+    drop(conn);
+
+    let root = home.join(".gemini/antigravity-cli");
+    let target_tf = root
+        .join("brain")
+        .join(target_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    let keep_tf = root
+        .join("brain")
+        .join(keep_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    let target_db = root.join("conversations").join(format!("{target_id}.db"));
+    let target_wal = root
+        .join("conversations")
+        .join(format!("{target_id}.db-wal"));
+    let target_lock = root.join("presence").join(format!("{target_id}.lock"));
+    write(&target_tf, "{}\n");
+    write(&keep_tf, "{}\n");
+    write(&target_db, "conv-db");
+    write(&target_wal, "conv-wal");
+    write(&target_lock, "");
+
+    let catalog = SessionCatalog::scan(home).expect("scan");
+    let summary = catalog
+        .delete_session(catalog.resolve(Some("agy"), target_id).expect("target"))
+        .expect("delete");
+    assert!(summary.files >= 3);
+    assert!(summary.directories >= 1);
+    assert_eq!(summary.index_records, 2);
+    assert!(!root.join("brain").join(target_id).exists());
+    assert!(!target_db.exists());
+    assert!(!target_wal.exists());
+    assert!(!target_lock.exists());
+    assert!(keep_tf.exists());
+
+    let after = SessionCatalog::scan(home).expect("rescan");
+    assert!(after.resolve(Some("agy"), target_id).is_err());
+    assert!(after.resolve(Some("agy"), keep_id).is_ok());
+
+    let restored = super::restore_session(home, &format!("agy:{target_id}")).expect("restore");
+    assert_eq!(restored, format!("agy:{target_id}"));
+    assert!(target_tf.exists());
+    assert!(target_db.exists());
+    assert!(target_lock.exists());
+    let final_cat = SessionCatalog::scan(home).expect("final scan");
+    assert!(final_cat.resolve(Some("agy"), target_id).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_deletion_rejects_symlink_escape_outside_brain_root() {
+    let temp = tempdir().expect("home");
+    let outside = tempdir().expect("outside");
+    let home = temp.path();
+    let db = init_agy_fixture_db(home);
+    let conn = rusqlite::Connection::open(&db).expect("db");
+    let id = "019f0000-0000-7000-8000-000000000051";
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Escape','',3,'2026-12-14 00:00:00Z','','','','','','',0,'antigravity-cli')",
+        [id],
+    ).expect("row");
+    drop(conn);
+
+    let root = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(root.join("brain")).expect("brain");
+    fs::create_dir_all(root.join("conversations")).expect("conversations");
+    let victim = outside.path().join("victim");
+    let logs = victim.join(".system_generated/logs");
+    fs::create_dir_all(&logs).expect("victim logs");
+    write(&victim.join("secret.txt"), "keep");
+    write(&logs.join("transcript.jsonl"), "{}\n");
+    std::os::unix::fs::symlink(&victim, root.join("brain").join(id)).expect("symlink");
+
+    let catalog = SessionCatalog::scan(home).expect("scan");
+    let err = catalog
+        .delete_session(catalog.resolve(Some("agy"), id).expect("target"))
+        .expect_err("must reject symlink escape");
+    assert!(err.to_string().contains("outside its provider store"));
+    assert!(victim.join("secret.txt").exists());
 }

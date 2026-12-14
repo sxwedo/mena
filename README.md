@@ -45,17 +45,22 @@ mise run build
 ## Quick start
 
 ```sh
+mena                          # open the unified 4-tab interactive console (1–4 switch tabs)
+mena doctor                   # audit config, agents, processes, sessions, skills, MCP, memories
 mena agent                    # choose and launch an agent in the current directory
 mena ag claude                # launch Claude Code
 mena ag codex --resume        # resume the latest Codex session in this project
 mena ps                       # list running coding-agent processes
 mena sessions                 # browse saved sessions
+mena ss search "refactor"     # search saved session transcripts concurrently
+mena ss inspect codex:019f... # inspect one saved session without opening the TUI
 mena ss --provider cursor     # filter sessions by provider
 mena ss --include-subagents   # include identified SubAgent sessions (a toggles in the browser)
 mena skills                   # browse installed Agent Skills
 mena sk inspect ponytail      # inspect one uniquely named Skill
 mena mcp                      # interactively browse MCP registrations
 mena mcp open codegraph       # open source config at the registration
+mena mcp toggle codegraph     # enable/disable an editable MCP registration in place
 mena mcp inspect codegraph --probe  # explicitly discover live MCP metadata
 mena memories                 # browse agent memory files
 mena ms inspect CLAUDE.md     # read one uniquely identified memory file
@@ -63,11 +68,13 @@ mena ms inspect CLAUDE.md     # read one uniquely identified memory file
 
 | Command | Purpose |
 |---|---|
+| `mena` | Open the unified 4-tab interactive TUI on a TTY (prints help when piped) |
+| `mena doctor` | Audit local setup: config, installed agents, live processes, and catalogs |
 | `mena agent` / `mena ag` | Launch an agent, fresh or from a native session |
 | `mena ps` | List running coding-agent processes |
-| `mena sessions` / `mena ss` | Search, inspect, fork from messages, rename, resume, hand off, export, trash, and restore sessions |
+| `mena sessions` / `mena ss` | Search, inspect, fork, rename, resume, hand off, export, trash, and restore sessions |
 | `mena skills` / `mena sk` | List, filter, inspect, and browse Agent Skills |
-| `mena mcp` | Browse grouped registrations; open/edit/delete config; explicitly probe metadata |
+| `mena mcp` | Browse grouped registrations; open/edit/toggle/delete config; probe metadata |
 | `mena memories` / `mena ms` | Browse, read, edit, and delete agent memory files |
 | `mena config init` | Create `~/.config/mena/config.toml` |
 
@@ -89,6 +96,7 @@ the plain table without opening the browser.
 | Oh My Pi | ✓ | ✓ | Claude/Codex handoff | context³ | ✓ |
 | Cursor Agent | ✓ | ✓² | Claude/Codex/OMP handoff | context³ | ✓ |
 | Grok | ✓ | ✓ | Claude/Codex/OMP handoff | context³ | — |
+| Antigravity (`agy`) | ✓ | ✓² | Claude/Codex/OMP handoff | context³ | — |
 | Goose | ✓ | — | — | — | ✓ |
 | Custom configuration | ✓ | — | — | — | — |
 

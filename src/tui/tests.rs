@@ -11,13 +11,17 @@ use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
 use ratatui::widgets::Cell;
 
-use super::agent_launcher::{
+use super::launcher::{
     AgentLauncherItem, draw_agent_selector, draw_continuation_selector, draw_mode_selector,
 };
-use super::common::*;
-use super::mcp::{app::McpApp, render::draw_mcp};
+use super::mcp::{
+    McpAction, McpApp, McpFocus, draw_mcp, handle_event as handle_mcp_event,
+    handle_key as handle_mcp_key,
+};
+use super::memory::MemoriesApp;
 use super::session::*;
-use super::skill::render::draw_skills;
+use super::skill::{SkillRow, SkillsApp, draw_skills};
+use super::widgets::*;
 use crate::continuation::{ContinuationMethod, ContinuationTarget};
 use crate::mcp::{McpRegistration, McpSourceFormat, McpTimeouts, McpToolPolicy, McpTransport};
 use crate::session::{
@@ -25,7 +29,6 @@ use crate::session::{
     SessionMessageKind, SessionMessageMetrics, TokenUsage,
 };
 use crate::settings::{ConfigColor, SessionDetailColorSettings};
-use crate::tui::skill::app::{SkillRow, SkillsApp};
 
 #[test]
 fn mcp_browser_groups_clients_and_centers_action_hints() {
@@ -1805,41 +1808,26 @@ fn transcript_session(id: &str, title: &str, path: &str) -> AgentSession {
 
 #[test]
 fn message_search_includes_sessions_whose_transcripts_match() {
-    // Neither session's scalar fields mention "rewrite"; only the first
-    // session's transcript does. Enter-style commit must surface it.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a = temp.path().join("a.jsonl");
+    let b = temp.path().join("b.jsonl");
+    std::fs::write(&a, "we should rewrite the parser").expect("write a");
+    std::fs::write(&b, "leave the parser as-is").expect("write b");
     let sessions = vec![
-        transcript_session("a", "Alpha work", "/tmp/a.jsonl"),
-        transcript_session("b", "Beta work", "/tmp/b.jsonl"),
+        transcript_session("a", "Alpha work", a.to_str().expect("utf8")),
+        transcript_session("b", "Beta work", b.to_str().expect("utf8")),
     ];
     let mut app = SessionsApp::new(sessions, BTreeSet::default());
     app.query = "rewrite".to_owned();
     app.recompute_filter();
-    // Scalar-only: no hits yet.
     assert!(app.filtered.is_empty());
 
-    let mut load_detail = |session: &AgentSession| {
-        let content = if session.id == "a" {
-            "we should rewrite the parser"
-        } else {
-            "leave the parser as-is"
-        };
-        Ok(SessionDetail {
-            session: session.clone(),
-            messages: vec![SessionMessage {
-                fork_point: None,
-                kind: SessionMessageKind::User,
-                timestamp: None,
-                model: None,
-                metrics: SessionMessageMetrics::default(),
-                content: content.to_owned(),
-            }],
-        })
-    };
-    assert!(start_message_search(&mut app, true));
-    while !step_message_search(&mut app, &mut load_detail) {}
+    assert!(start_background_search(&mut app));
+    while pump_background_search(&mut app) {
+        std::thread::yield_now();
+    }
 
-    assert_eq!(app.filtered.len(), 1);
-    assert_eq!(app.filtered[0], 0);
+    assert_eq!(app.filtered, [0]);
     assert_eq!(app.message_search.as_ref().map(BTreeSet::len), Some(1));
     assert!(app.search_in_progress.is_none());
     assert!(app.status.as_ref().is_some_and(|status| !status.is_error));
@@ -1847,28 +1835,18 @@ fn message_search_includes_sessions_whose_transcripts_match() {
 
 #[test]
 fn editing_the_query_clears_committed_message_search() {
-    let sessions = vec![transcript_session("a", "Alpha", "/tmp/a.jsonl")];
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a = temp.path().join("a.jsonl");
+    std::fs::write(&a, "rewrite the parser").expect("write a");
+    let sessions = vec![transcript_session("a", "Alpha", a.to_str().expect("utf8"))];
     let mut app = SessionsApp::new(sessions, BTreeSet::default());
     app.query = "rewrite".to_owned();
-    let mut load_detail = |session: &AgentSession| {
-        Ok(SessionDetail {
-            session: session.clone(),
-            messages: vec![SessionMessage {
-                fork_point: None,
-                kind: SessionMessageKind::User,
-                timestamp: None,
-                model: None,
-                metrics: SessionMessageMetrics::default(),
-                content: "rewrite the parser".to_owned(),
-            }],
-        })
-    };
-    assert!(start_message_search(&mut app, true));
-    while !step_message_search(&mut app, &mut load_detail) {}
+    assert!(start_background_search(&mut app));
+    while pump_background_search(&mut app) {
+        std::thread::yield_now();
+    }
     assert_eq!(app.filtered.len(), 1);
 
-    // Typing one more char should drop the stale transcript search and fall
-    // back to scalar-only filtering (which no longer matches).
     app.query.push('!');
     app.clear_message_search();
     assert!(app.message_search.is_none());
@@ -1879,19 +1857,15 @@ fn editing_the_query_clears_committed_message_search() {
 fn message_search_without_load_detail_is_a_noop() {
     let sessions = vec![transcript_session("a", "Alpha", "/tmp/a.jsonl")];
     let mut app = SessionsApp::new(sessions, BTreeSet::default());
-    app.query = "rewrite".to_owned();
-    // No loader: start_message_search returns false synchronously and never
-    // spawns an incremental search.
-    assert!(!start_message_search(&mut app, false));
+    app.query = "   ".to_owned();
+    assert!(!start_background_search(&mut app));
     assert!(app.message_search.is_none());
     assert!(app.search_in_progress.is_none());
-    assert!(app.filtered.is_empty());
 }
 
 #[test]
 fn search_progress_text_reports_scanned_and_hit_counts() {
     let progress = InProgressSearch {
-        transcript: None,
         query: "rewrite".to_owned(),
         hits: [1usize, 4].into_iter().collect(),
         snippets: BTreeMap::new(),
@@ -1907,31 +1881,23 @@ fn search_progress_text_reports_scanned_and_hit_counts() {
 
 #[test]
 fn abort_message_search_discards_partial_results() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a = temp.path().join("a.jsonl");
+    let b = temp.path().join("b.jsonl");
+    std::fs::write(&a, "rewrite the parser").expect("write a");
+    std::fs::write(&b, "rewrite two").expect("write b");
     let sessions = vec![
-        transcript_session("a", "Alpha", "/tmp/a.jsonl"),
-        transcript_session("b", "Beta", "/tmp/b.jsonl"),
+        transcript_session("a", "Alpha", a.to_str().expect("utf8")),
+        transcript_session("b", "Beta", b.to_str().expect("utf8")),
     ];
     let mut app = SessionsApp::new(sessions, BTreeSet::default());
     app.query = "rewrite".to_owned();
-    assert!(start_message_search(&mut app, true));
-    // Scan one session, then cancel before finishing.
-    let mut load_detail = |session: &AgentSession| {
-        Ok(SessionDetail {
-            session: session.clone(),
-            messages: vec![SessionMessage {
-                fork_point: None,
-                kind: SessionMessageKind::User,
-                timestamp: None,
-                model: None,
-                metrics: SessionMessageMetrics::default(),
-                content: "rewrite the parser".to_owned(),
-            }],
-        })
-    };
-    step_message_search(&mut app, &mut load_detail);
+    assert!(start_background_search(&mut app));
     assert!(app.search_in_progress.is_some());
+    if let Some(bg) = app.bg_search.take() {
+        bg.cancel();
+    }
     abort_message_search(&mut app);
-    // No committed message search, and the footer status reflects the cancel.
     assert!(app.message_search.is_none());
     assert!(app.search_in_progress.is_none());
     assert!(app.status.as_ref().is_some_and(|status| status.is_error));
@@ -2342,7 +2308,7 @@ fn selected_open_path_returns_containing_directory() {
 
 #[test]
 fn digit_keys_map_to_the_shared_surface_set() {
-    use super::common::{Surface, surface_for_digit};
+    use super::widgets::{Surface, surface_for_digit};
 
     assert_eq!(surface_for_digit('1'), Some(Surface::Sessions));
     assert_eq!(surface_for_digit('2'), Some(Surface::Skills));
@@ -2488,4 +2454,302 @@ fn returning_to_sessions_retains_state_and_rebinds_search_hits_by_target() {
     assert!(app.include_subagents);
     assert_eq!(app.filtered, [2]);
     assert_eq!(app.selected_session().expect("same selection").id, "second");
+}
+
+mod mcp_and_memory_tests {
+    use super::*;
+    use crate::mcp::{McpDetail, McpProbe, McpProbeStatus};
+    use crate::memory::MemoryFile;
+
+    fn mcp_reg(name: &str, provider: &str, description: &str) -> McpRegistration {
+        let mut r = fixture_mcp_registration(name);
+        r.provider = provider.to_owned();
+        r.selector = format!("{provider}:user:{name}");
+        r.source_format = McpSourceFormat::Json;
+        r.display_name = None;
+        r.command = Some(format!("{name}-mcp"));
+        r.description = Some(description.to_owned());
+        r
+    }
+
+    fn mem_file(name: &str, provider: &str, scope: &str) -> MemoryFile {
+        MemoryFile {
+            name: name.to_owned(),
+            provider: provider.to_owned(),
+            scope: scope.to_owned(),
+            path: PathBuf::from(format!("/{provider}/{scope}/{name}")),
+            location: scope.to_owned(),
+            size_bytes: 10,
+        }
+    }
+
+    #[test]
+    fn mcp_search_and_probe_bind_to_originating_registration() {
+        let mut app = McpApp::new(vec![
+            mcp_reg("docs", "codex", "documentation"),
+            mcp_reg("codegraph", "claude", "repository graph"),
+        ]);
+        app.query = "graph".to_owned();
+        app.recompute_filter();
+        assert_eq!(app.visible, [1]);
+
+        let first = mcp_reg("first", "codex", "first server");
+        let second = mcp_reg("second", "claude", "second server");
+        let mut papp = McpApp::new(vec![first.clone(), second]);
+        let idx = papp.begin_probe(0).expect("probe");
+        papp.select_next();
+        papp.finish_probe(
+            idx,
+            Ok(McpDetail {
+                registration: first,
+                probe: Some(McpProbe {
+                    status: McpProbeStatus::Success,
+                    duration_ms: 7,
+                    protocol_version: Some("2025-11-25".to_owned()),
+                    ..McpProbe::default()
+                }),
+            }),
+        );
+        assert!(
+            papp.selected_detail_text()
+                .expect("second")
+                .contains("Runtime metadata: not probed")
+        );
+        papp.select_previous();
+        assert!(
+            papp.selected_detail_text()
+                .expect("first")
+                .contains("Runtime metadata: success (7ms)")
+        );
+    }
+
+    #[test]
+    fn mcp_source_actions_delete_and_toggle_preserve_boundaries() {
+        let orig = mcp_reg("docs", "codex", "old");
+        let mut refreshed = orig.clone();
+        refreshed.command = Some("new-server".to_owned());
+        let mut app = McpApp::new(vec![orig]);
+        app.finish_source_action(0, "edit", "edited", Ok(vec![refreshed.clone()]));
+        assert_eq!(
+            app.selected_registration()
+                .and_then(|r| r.command.as_deref()),
+            Some("new-server")
+        );
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| !n.error && n.message.starts_with("edited "))
+        );
+
+        let action = handle_mcp_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+        assert!(matches!(action, McpAction::Toggle { index: 0 }));
+
+        let mut toggled = refreshed;
+        toggled.enabled = false;
+        app.finish_toggle(0, Ok((toggled.clone(), vec![toggled])));
+        assert_eq!(app.selected_registration().map(|r| r.enabled), Some(false));
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| !n.error && n.message.starts_with("disabled "))
+        );
+
+        let mut plugin = mcp_reg("docs", "claude", "docs");
+        plugin.scope = "plugin".to_owned();
+        let mut papp = McpApp::new(vec![plugin]);
+        assert!(matches!(
+            handle_mcp_key(
+                &mut papp,
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)
+            ),
+            McpAction::Continue
+        ));
+        assert!(papp.notice.as_ref().is_some_and(|n| n.error));
+        assert_eq!(papp.begin_external_edit(), None);
+
+        let mut jsonc = mcp_reg("docs", "opencode", "docs");
+        jsonc.source_format = McpSourceFormat::Jsonc;
+        let mut japp = McpApp::new(vec![jsonc]);
+        assert_eq!(japp.begin_external_edit(), Some(0));
+        japp.begin_delete();
+        assert_eq!(japp.pending_delete, None);
+        assert!(japp.notice.as_ref().is_some_and(|n| n.error));
+
+        let mut dapp = McpApp::new(vec![
+            mcp_reg("first", "codex", "first"),
+            mcp_reg("second", "codex", "second"),
+        ]);
+        dapp.select_next();
+        dapp.begin_delete();
+        dapp.finish_delete(1, Ok(vec![mcp_reg("first", "codex", "first")]));
+        assert_eq!(dapp.registrations.len(), 1);
+        assert_eq!(dapp.pending_delete, None);
+    }
+
+    #[test]
+    fn mcp_keys_scroll_confirmations_and_detail_u16_bounds() {
+        let mut app = McpApp::new(vec![
+            fixture_mcp_registration("first"),
+            fixture_mcp_registration("second"),
+        ]);
+        app.detail_max_scroll = usize::from(u16::MAX) + 25;
+        handle_mcp_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        handle_mcp_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.focus, McpFocus::Detail);
+        assert_eq!(app.detail_scroll, 1);
+        app.scroll_detail(isize::MAX);
+        assert_eq!(app.detail_scroll, usize::from(u16::MAX) + 25);
+
+        let mut papp = McpApp::new(vec![
+            fixture_mcp_registration("confirmed"),
+            fixture_mcp_registration("other"),
+        ]);
+        handle_mcp_key(
+            &mut papp,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        );
+        handle_mcp_event(
+            &mut papp,
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(papp.pending_probe, Some(0));
+        papp.select_next();
+        assert!(matches!(
+            handle_mcp_key(
+                &mut papp,
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
+            ),
+            McpAction::Probe { index: 0 }
+        ));
+        assert!(matches!(
+            handle_mcp_key(
+                &mut papp,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
+            ),
+            McpAction::Continue
+        ));
+
+        let mut dapp = McpApp::new(vec![
+            fixture_mcp_registration("a"),
+            fixture_mcp_registration("b"),
+        ]);
+        dapp.select_next();
+        assert!(matches!(
+            handle_mcp_key(
+                &mut dapp,
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)
+            ),
+            McpAction::Open { index: 1 }
+        ));
+        assert!(matches!(
+            handle_mcp_key(
+                &mut dapp,
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)
+            ),
+            McpAction::Edit { index: 1 }
+        ));
+        handle_mcp_key(
+            &mut dapp,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            handle_mcp_key(
+                &mut dapp,
+                KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)
+            ),
+            McpAction::Continue
+        ));
+        assert!(matches!(
+            handle_mcp_key(
+                &mut dapp,
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
+            ),
+            McpAction::Delete { index: 1 }
+        ));
+    }
+
+    #[test]
+    fn memory_filter_delete_and_regression_scroll_preserve_target() {
+        let mut memories = MemoriesApp::new(vec![
+            mem_file("CLAUDE.md", "claude", "user"),
+            mem_file("AGENTS.md", "codex", "user"),
+            mem_file("CLAUDE.md", "claude", "project"),
+        ]);
+        memories.query = "codex".to_owned();
+        memories.recompute_filter();
+        assert_eq!(memories.selected_file().unwrap().provider, "codex");
+        memories.query = "claude project".to_owned();
+        memories.recompute_filter();
+        assert_eq!(memories.selected_file().unwrap().scope, "project");
+
+        memories.query.clear();
+        memories.recompute_filter();
+        memories.begin_delete();
+        assert_eq!(memories.pending_delete, Some(0));
+        memories.select_next();
+        assert_eq!(memories.pending_delete, Some(0));
+        let act = super::super::memory::handle_memory_key(
+            &mut memories,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        assert!(
+            matches!(act, super::super::memory::MemoryAction::Delete { ref path, .. } if path.ends_with("CLAUDE.md"))
+        );
+        let first_path = memories.files[0].path.clone();
+        memories.apply_deletion(&first_path);
+        assert_eq!(memories.files.len(), 2);
+    }
+
+    #[test]
+    fn session_detail_layout_cache_handles_short_and_wrapping_lines() {
+        let mut s = fixture_session();
+        s.id = "ses-cache".to_owned();
+        let detail = SessionDetail {
+            session: s,
+            messages: vec![SessionMessage {
+                fork_point: None,
+                kind: SessionMessageKind::User,
+                timestamp: Some("2025-01-01T00:00:00Z".into()),
+                model: None,
+                metrics: SessionMessageMetrics::default(),
+                content: "short line\nthis is a much longer line intended to wrap cleanly when width is narrow".into(),
+            }],
+        };
+        let cache = DetailLayoutCache::new(
+            &detail,
+            30,
+            SessionDetailTheme::default(),
+            DetailScope::Conversation,
+        );
+        assert!(cache.total_height() > cache.lines.len());
+        let (start, end, _) = cache.visible_span(0, 5);
+        assert!(end > start);
+    }
+
+    #[test]
+    fn detail_y_key_attempts_resume_command_copy_or_reports_status() {
+        let s = fixture_session();
+        let mut app = SessionsApp::new(vec![s.clone()], BTreeSet::new());
+        app.open_detail(SessionDetail {
+            session: s,
+            messages: Vec::new(),
+        });
+        handle_detail_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            None,
+            None,
+        );
+        assert!(app.detail_status.as_ref().is_some_and(|st| {
+            st.text.contains("Copied resume command:") || st.text.contains("Copy failed:")
+        }));
+    }
 }

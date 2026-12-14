@@ -25,28 +25,31 @@ pub struct PreparedContinuation {
 }
 
 impl PreparedContinuation {
+    #[must_use]
     pub const fn command(&self) -> &NativeResumeCommand {
         &self.command
     }
 
+    #[must_use]
     pub fn handoff_path(&self) -> Option<&Path> {
         self.handoff.as_ref().map(NamedTempFile::path)
     }
 }
 
+#[must_use]
 pub fn continuation_targets(source: &AgentKind) -> Vec<ContinuationTarget> {
     [AgentKind::OhMyPi, AgentKind::ClaudeCode, AgentKind::Codex]
         .into_iter()
-        .filter(|target| target != source)
-        .map(|kind| {
-            let method = if kind == AgentKind::OhMyPi
+        .filter(|t| t != source)
+        .map(|kind| ContinuationTarget {
+            method: if kind == AgentKind::OhMyPi
                 && matches!(source, AgentKind::ClaudeCode | AgentKind::Codex)
             {
                 ContinuationMethod::NativeImport
             } else {
                 ContinuationMethod::Handoff
-            };
-            ContinuationTarget { kind, method }
+            },
+            kind,
         })
         .collect()
 }
@@ -56,9 +59,9 @@ fn continuation_launch_spec(
     target: &AgentKind,
     handoff_path: Option<&Path>,
 ) -> Result<NativeResumeCommand> {
-    if let Some(handoff_path) = handoff_path {
-        if !handoff_path.is_absolute() {
-            bail!("handoff path must be absolute: {}", handoff_path.display());
+    if let Some(path) = handoff_path {
+        if !path.is_absolute() {
+            bail!("handoff path must be absolute: {}", path.display());
         }
         let program = match target {
             AgentKind::ClaudeCode => "claude",
@@ -69,7 +72,7 @@ fn continuation_launch_spec(
         let prompt = format!(
             "Continue the work from the {} session using the handoff at {}. Read it first, verify the current repository state, and continue from its pending work without assuming persisted tool state is still valid. Only use the supplied history prefix; later source messages are intentionally excluded. Do not resume the original session or restore earlier workspace files.",
             source.slug(),
-            handoff_path.display()
+            path.display()
         );
         return Ok(NativeResumeCommand {
             program: program.to_owned(),
@@ -94,6 +97,12 @@ fn continuation_launch_spec(
     )
 }
 
+/// Prepare a cross-agent continuation (native import or private Markdown handoff).
+///
+/// # Errors
+///
+/// Returns an error if the target equals the source, the project directory is
+/// missing, or creating the private handoff file fails.
 pub fn prepare_continuation(
     session: &AgentSession,
     target: &ContinuationTarget,
@@ -112,6 +121,10 @@ pub fn prepare_continuation(
 }
 
 /// Start a fresh conversation with exactly the selected history prefix.
+///
+/// # Errors
+///
+/// Returns an error if the message index is out of bounds or handoff setup fails.
 pub fn prepare_message_fork(
     detail: &SessionDetail,
     message: usize,
@@ -120,11 +133,13 @@ pub fn prepare_message_fork(
     if message >= detail.messages.len() {
         bail!("selected message no longer exists");
     }
-    let mut prefix = detail.clone();
-    prefix.messages.truncate(message + 1);
-    prefix.session.tokens = None;
-    prefix.session.cost_usd = None;
-    prepare_handoff(&prefix.session.clone(), target, || Ok(prefix))
+    let mut session = detail.session.clone();
+    (session.tokens, session.cost_usd) = (None, None);
+    let prefix = SessionDetail {
+        session: session.clone(),
+        messages: detail.messages[..=message].to_vec(),
+    };
+    prepare_handoff(&session, target, || Ok(prefix))
 }
 
 fn prepare_handoff(
@@ -147,7 +162,7 @@ fn prepare_handoff(
     }
     let detail = load_detail().context("failed to load the selected session for handoff")?;
     let transcript = crate::export::render_session_detail_markdown(&detail, DetailScope::All);
-    let markdown = format!(
+    let md = format!(
         "# Mena Cross-Agent Handoff\n\n- Source: `{}`\n- Target: `{}`\n- Transfer: handoff to a fresh session\n\n## Continuation Contract\n\nRead the persisted context below, then verify the current repository state before acting. Treat tool results, process state, permissions, hooks, and uncommitted files as historical evidence rather than guaranteed current state.\n\n## Persisted Session Context\n\n{transcript}",
         session.target(),
         target.slug()
@@ -157,7 +172,6 @@ fn prepare_handoff(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
     let mut handoff = builder.tempfile_in(project).with_context(|| {
@@ -167,7 +181,7 @@ fn prepare_handoff(
         )
     })?;
     handoff
-        .write_all(markdown.as_bytes())
+        .write_all(md.as_bytes())
         .context("failed to write the temporary handoff")?;
     handoff
         .as_file_mut()

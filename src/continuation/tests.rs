@@ -73,6 +73,23 @@ fn continuation_targets_exclude_the_source_and_describe_the_transfer_method() {
             },
         ]
     );
+    assert_eq!(
+        continuation_targets(&AgentKind::Antigravity),
+        vec![
+            ContinuationTarget {
+                kind: AgentKind::OhMyPi,
+                method: ContinuationMethod::Handoff,
+            },
+            ContinuationTarget {
+                kind: AgentKind::ClaudeCode,
+                method: ContinuationMethod::Handoff,
+            },
+            ContinuationTarget {
+                kind: AgentKind::Codex,
+                method: ContinuationMethod::Handoff,
+            },
+        ]
+    );
 }
 
 #[test]

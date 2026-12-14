@@ -1,84 +1,148 @@
 use std::fmt::Write as _;
+use std::io::{IsTerminal, stdout};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use anstyle::{AnsiColor, Color as Ansi, Style};
+use chrono::DateTime;
 use unicode_width::UnicodeWidthStr;
 
 use crate::mcp::{McpDetail, McpProbe, McpRegistration, McpServerCapabilities};
 use crate::memory::{MemoryDetail, MemoryFile};
-use crate::process::LiveAgent;
+use crate::process::{AgentKind, LiveAgent};
 use crate::session::{
-    AgentSession, MetricError, ModelUsageSummary, ResponseMetrics, TokenUsage, ToolMetrics,
+    AgentSession, DetailScope, MetricError, ModelUsageSummary, ResponseMetrics, SessionDetail,
+    SessionMessage, SessionMessageKind, TokenUsage, ToolMetrics,
 };
 use crate::skill::{AgentSkill, SkillDetail};
 
+pub const TOOL_TOKEN_ACCOUNTING_NOTE: &str =
+    "Token accounting: provider response totals only; no per-call token value is persisted.";
+
+pub struct DoctorReport<'a> {
+    pub config_path: &'a Path,
+    pub config_exists: bool,
+    pub installed: &'a [(AgentKind, bool)],
+    pub live_count: usize,
+    pub sessions_by_provider: &'a [(&'a str, usize)],
+    pub session_warnings: &'a [String],
+    pub skill_count: usize,
+    pub mcp_counts: (usize, usize, usize),
+    pub memory_count: usize,
+}
+
+#[must_use]
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn ansi_enabled() -> bool {
+    stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
+}
+
+fn paint(text: &str, color: AnsiColor, bold: bool, enabled: bool) -> String {
+    if !enabled {
+        return text.to_owned();
+    }
+    let mut style = Style::new().fg_color(Some(Ansi::Ansi(color)));
+    if bold {
+        style = style.bold();
+    }
+    format!("{style}{text}{style:#}")
+}
+
+fn paint_dim(text: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_owned();
+    }
+    let style = Style::new().dimmed();
+    format!("{style}{text}{style:#}")
+}
+
+fn paint_provider(provider: &str, color: bool) -> String {
+    let tagged = format!("[{provider}]");
+    match provider {
+        "claude" => paint(&tagged, AnsiColor::Magenta, false, color),
+        "codex" => paint(&tagged, AnsiColor::Yellow, false, color),
+        "agy" => paint(&tagged, AnsiColor::Cyan, false, color),
+        _ => tagged,
+    }
+}
+
+fn paint_scope(scope: &str, primary: bool, color: bool) -> String {
+    let c = if primary {
+        AnsiColor::Cyan
+    } else {
+        AnsiColor::Green
+    };
+    paint(&format!("[{scope}]"), c, false, color)
+}
+
+#[must_use]
 pub fn render_process_table(agents: &[LiveAgent], verbose: bool) -> String {
     if agents.is_empty() {
         return "No running developer-agent processes found.\n".to_owned();
     }
-
     let mut headers = vec!["KIND", "PID", "CWD", "RUNTIME", "STATUS"];
     if verbose {
         headers.push("COMMAND");
     }
-    let rows = agents
+    let rows: Vec<Vec<String>> = agents
         .iter()
-        .map(|agent| {
-            let mut row = vec![
-                agent.kind.slug().to_owned(),
-                agent.process.pid.to_string(),
-                agent
-                    .process
+        .map(|a| {
+            let mut r = vec![
+                a.kind.slug().to_owned(),
+                a.process.pid.to_string(),
+                a.process
                     .cwd
                     .as_deref()
-                    .map_or_else(|| "-".to_owned(), |cwd| cwd.display().to_string()),
-                format_duration(agent.process.run_time),
-                agent.process.status.clone(),
+                    .map_or_else(|| "-".to_owned(), |c| c.display().to_string()),
+                format_duration(a.process.run_time),
+                a.process.status.clone(),
             ];
             if verbose {
-                row.push(agent.process.command.join(" "));
+                r.push(a.process.command.join(" "));
             }
-            row
+            r
         })
-        .collect::<Vec<_>>();
+        .collect();
     strip_terminal_controls(&render_table(&headers, &rows))
 }
 
+#[must_use]
 pub fn render_session_table(sessions: &[AgentSession]) -> String {
     if sessions.is_empty() {
         return "No saved developer-agent sessions found.\n".to_owned();
     }
-
+    let now = now_unix_secs();
     let headers = ["TARGET", "AGENT", "PROJECT", "TITLE / SUMMARY", "UPDATED"];
     let rows: Vec<Vec<String>> = sessions
         .iter()
-        .map(|session| {
+        .map(|s| {
             vec![
-                session.short_target(),
-                session.kind.to_string(),
-                session
-                    .project
+                s.short_target(),
+                s.kind.to_string(),
+                s.project
                     .as_deref()
                     .map_or_else(|| "-".to_owned(), project_label),
-                session.display_title(),
-                format_age(session.updated_at),
+                s.display_title(),
+                format!("{} ago", format_age(s.updated_at, now)),
             ]
         })
         .collect();
     render_table(&headers, &rows)
 }
 
+#[must_use]
 pub fn render_skill_table(skills: &[AgentSkill]) -> String {
-    let bold_cyan = anstyle::Style::new()
-        .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Cyan)))
-        .bold();
-    let green =
-        anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Green)));
-    let cyan = anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Cyan)));
-    let magenta =
-        anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Magenta)));
-    let yellow =
-        anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Yellow)));
-    let reset = anstyle::Style::new();
-
+    if skills.is_empty() {
+        return "No skills discovered.\n".to_owned();
+    }
+    let color = ansi_enabled();
     let headers = [
         "NAME",
         "PROVIDER",
@@ -90,193 +154,102 @@ pub fn render_skill_table(skills: &[AgentSkill]) -> String {
     ];
     let rows: Vec<Vec<String>> = skills
         .iter()
-        .map(|skill| {
-            let triggers = if skill.triggers.is_empty() {
-                "-".to_string()
+        .map(|s| {
+            let triggers = if s.triggers.is_empty() {
+                "-".to_owned()
             } else {
-                skill.triggers.join(", ")
+                s.triggers.join(", ")
             };
-            let description = skill
+            let desc = s
                 .description
                 .as_deref()
+                .and_then(|d| d.split('\n').next())
                 .unwrap_or("-")
-                .split('\n')
-                .next()
-                .unwrap_or("-")
-                .to_string();
-
-            let scope_styled = if skill.scope == "global" {
-                format!("{cyan}[{}]{reset}", skill.scope)
+                .to_owned();
+            let kind = if s.is_symlink {
+                paint("[symlink]", AnsiColor::Yellow, false, color)
             } else {
-                format!("{green}[{}]{reset}", skill.scope)
+                "[file]".to_owned()
             };
-
-            let provider_styled = match skill.provider.as_str() {
-                "claude" => format!("{magenta}[{}]{reset}", skill.provider),
-                "codex" => format!("{yellow}[{}]{reset}", skill.provider),
-                _ => format!("[{}]", skill.provider),
-            };
-
-            let type_styled = if skill.is_symlink {
-                format!("{yellow}[symlink]{reset}")
-            } else {
-                "[file]".to_string()
-            };
-
             vec![
-                format!("{bold_cyan}{}{reset}", skill.name),
-                provider_styled,
-                type_styled,
-                skill.location.clone(),
-                scope_styled,
+                paint(&s.name, AnsiColor::Cyan, true, color),
+                paint_provider(&s.provider, color),
+                kind,
+                s.location.clone(),
+                paint_scope(&s.scope, s.scope == "global", color),
                 triggers,
-                description,
+                desc,
             ]
         })
         .collect();
     render_table(&headers, &rows)
 }
 
+#[must_use]
 pub fn render_skill_detail(detail: &SkillDetail) -> String {
-    let bold_magenta = anstyle::Style::new()
-        .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Magenta)))
-        .bold();
-    let bold_cyan = anstyle::Style::new()
-        .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Cyan)))
-        .bold();
-    let green =
-        anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Green)));
-    let red = anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Red)));
-    let dim = anstyle::Style::new().dimmed();
-    let reset = anstyle::Style::new();
-
-    let mut out = String::new();
+    let color = ansi_enabled();
     let s = &detail.skill;
-
-    let _ = writeln!(
-        out,
-        "╭─────────────────────────────────────────────────────────────"
-    );
-    let _ = writeln!(out, "│ {bold_cyan}Skill Inspector:{reset} {}", s.name);
-    let _ = writeln!(
-        out,
-        "├─────────────────────────────────────────────────────────────"
-    );
-    let _ = writeln!(out, "│ {bold_magenta}Provider:{reset}    {}", s.provider);
-    let _ = writeln!(out, "│ {bold_magenta}Scope:{reset}       {}", s.scope);
-    let _ = writeln!(
-        out,
-        "│ {bold_magenta}Path:{reset}        {dim}{}{reset}",
-        s.path.display()
-    );
-    let _ = writeln!(
-        out,
-        "│ {bold_magenta}Valid:{reset}       {}",
-        if s.valid {
-            format!("{green}✓ true{reset}")
-        } else {
-            format!("{red}✗ false{reset}")
-        }
-    );
+    let valid = if s.valid {
+        paint("✓ true", AnsiColor::Green, false, color)
+    } else {
+        paint("✗ false", AnsiColor::Red, false, color)
+    };
+    let mut fields = vec![
+        ("Provider:", s.provider.clone()),
+        ("Scope:", s.scope.clone()),
+        ("Path:", paint_dim(&s.path.display().to_string(), color)),
+        ("Valid:", valid),
+    ];
     if !s.triggers.is_empty() {
-        let _ = writeln!(
-            out,
-            "│ {bold_magenta}Triggers:{reset}    {}",
-            s.triggers.join(", ")
-        );
+        fields.push(("Triggers:", s.triggers.join(", ")));
     }
     if let Some(desc) = &s.description {
-        let _ = writeln!(out, "│ {bold_magenta}Description:{reset} {desc}");
+        fields.push(("Description:", desc.clone()));
     }
+    let mut out = render_box("Skill Inspector:", &s.name, &fields, false, color);
     let _ = writeln!(
         out,
-        "╰─────────────────────────────────────────────────────────────\n"
-    );
-    let _ = writeln!(
-        out,
-        "{dim}--- Content Preview ---{reset}\n{}",
+        "\n{}\n{}",
+        paint_dim("--- Content Preview ---", color),
         detail.content
     );
     out
 }
 
+#[must_use]
 pub fn render_memory_table(files: &[MemoryFile]) -> String {
-    let bold_cyan = anstyle::Style::new()
-        .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Cyan)))
-        .bold();
-    let green =
-        anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Green)));
-    let cyan = anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Cyan)));
-    let magenta =
-        anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Magenta)));
-    let yellow =
-        anstyle::Style::new().fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Yellow)));
-    let reset = anstyle::Style::new();
-
+    if files.is_empty() {
+        return "No memory files discovered.\n".to_owned();
+    }
+    let color = ansi_enabled();
     let headers = ["NAME", "PROVIDER", "SCOPE", "SIZE", "LOCATION", "PATH"];
     let rows: Vec<Vec<String>> = files
         .iter()
-        .map(|file| {
-            let scope_styled = if file.scope == "user" {
-                format!("{cyan}[{}]{reset}", file.scope)
-            } else {
-                format!("{green}[{}]{reset}", file.scope)
-            };
-            let provider_styled = match file.provider.as_str() {
-                "claude" => format!("{magenta}[{}]{reset}", file.provider),
-                "codex" => format!("{yellow}[{}]{reset}", file.provider),
-                _ => format!("[{}]", file.provider),
-            };
+        .map(|f| {
             vec![
-                format!("{bold_cyan}{}{reset}", file.name),
-                provider_styled,
-                scope_styled,
-                format_bytes(file.size_bytes),
-                file.location.clone(),
-                file.path.display().to_string(),
+                paint(&f.name, AnsiColor::Cyan, true, color),
+                paint_provider(&f.provider, color),
+                paint_scope(&f.scope, f.scope == "user", color),
+                format_bytes(f.size_bytes),
+                f.location.clone(),
+                f.path.display().to_string(),
             ]
         })
         .collect();
     render_table(&headers, &rows)
 }
 
+#[must_use]
 pub fn render_memory_detail(detail: &MemoryDetail) -> String {
-    let bold_cyan = anstyle::Style::new()
-        .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Cyan)))
-        .bold();
-    let bold_magenta = anstyle::Style::new()
-        .fg_color(Some(anstyle::Color::Ansi(anstyle::AnsiColor::Magenta)))
-        .bold();
-    let dim = anstyle::Style::new().dimmed();
-    let reset = anstyle::Style::new();
-
-    let mut out = String::new();
-    let file = &detail.file;
-    let _ = writeln!(
-        out,
-        "╭─────────────────────────────────────────────────────────────"
-    );
-    let _ = writeln!(out, "│ {bold_cyan}Memory File:{reset} {}", file.name);
-    let _ = writeln!(
-        out,
-        "├─────────────────────────────────────────────────────────────"
-    );
-    let _ = writeln!(out, "│ {bold_magenta}Provider:{reset}    {}", file.provider);
-    let _ = writeln!(out, "│ {bold_magenta}Scope:{reset}       {}", file.scope);
-    let _ = writeln!(
-        out,
-        "│ {bold_magenta}Size:{reset}        {}",
-        format_bytes(file.size_bytes)
-    );
-    let _ = writeln!(
-        out,
-        "│ {bold_magenta}Path:{reset}        {dim}{}{reset}",
-        file.path.display()
-    );
-    let _ = writeln!(
-        out,
-        "├─────────────────────────────────────────────────────────────"
-    );
+    let color = ansi_enabled();
+    let f = &detail.file;
+    let fields = [
+        ("Provider:", f.provider.clone()),
+        ("Scope:", f.scope.clone()),
+        ("Size:", format_bytes(f.size_bytes)),
+        ("Path:", paint_dim(&f.path.display().to_string(), color)),
+    ];
+    let mut out = render_box("Memory File:", &f.name, &fields, true, color);
     out.push_str(&detail.content);
     if !detail.content.ends_with('\n') {
         out.push('\n');
@@ -284,18 +257,132 @@ pub fn render_memory_detail(detail: &MemoryDetail) -> String {
     out
 }
 
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    if bytes < KIB {
-        format!("{bytes} B")
-    } else if bytes < MIB {
-        format!("{}.{} KiB", bytes / KIB, (bytes % KIB) * 10 / KIB)
-    } else {
-        format!("{}.{} MiB", bytes / MIB, (bytes % MIB) * 10 / MIB)
+fn render_box(
+    title: &str,
+    name: &str,
+    fields: &[(&str, String)],
+    mid_close: bool,
+    color: bool,
+) -> String {
+    const RULE: &str = "─────────────────────────────────────────────────────────────";
+    let mut out = format!(
+        "╭{RULE}\n│ {} {name}\n├{RULE}\n",
+        paint(title, AnsiColor::Cyan, true, color)
+    );
+    for (label, value) in fields {
+        let pad = 13usize.saturating_sub(label.len());
+        let _ = writeln!(
+            out,
+            "│ {}{:pad$}{value}",
+            paint(label, AnsiColor::Magenta, true, color),
+            ""
+        );
     }
+    let _ = writeln!(out, "{}{RULE}", if mid_close { "├" } else { "╰" });
+    out
 }
 
+#[must_use]
+pub fn format_message_header(msg: &SessionMessage, include_metrics: bool) -> String {
+    let ts = msg.timestamp.as_deref().unwrap_or("-");
+    let mut header = format!("[{ts}] {}", msg.kind.label());
+    if let Some(model) = msg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        let _ = write!(header, " · {model}");
+    }
+    if include_metrics {
+        if let Some(resp) = msg.metrics.response.as_ref() {
+            for metric in format_response_header_metrics(resp) {
+                let _ = write!(header, " · {metric}");
+            }
+        }
+        if let Some(tool) = msg.metrics.tool.as_ref()
+            && let Some(sum) = format_tool_summary(tool)
+        {
+            let _ = write!(header, " · {sum}");
+        }
+    }
+    header
+}
+
+#[must_use]
+pub fn render_session_detail_text(detail: &SessionDetail, scope: DetailScope) -> String {
+    let mut out = String::new();
+    let s = &detail.session;
+    let now = now_unix_secs();
+    for (k, v) in [
+        ("Target:", s.target()),
+        ("Agent:", s.kind.to_string()),
+        (
+            "Title:",
+            s.title.as_deref().unwrap_or("(untitled)").to_owned(),
+        ),
+        (
+            "Project:",
+            s.project
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), |p| p.display().to_string()),
+        ),
+        (
+            "Started:",
+            s.started_at.as_deref().unwrap_or("-").to_owned(),
+        ),
+        (
+            "Updated:",
+            format!(
+                "{} ({} ago)",
+                format_unix_timestamp(s.updated_at),
+                format_age(s.updated_at, now)
+            ),
+        ),
+        (
+            "Tokens:",
+            s.tokens.map_or_else(|| "-".to_owned(), format_count),
+        ),
+        ("Cost:", format_cost(s.cost_usd)),
+        ("Log:", s.path.display().to_string()),
+    ] {
+        if k == "Title:" && s.is_subagent {
+            let _ = writeln!(
+                out,
+                "SubAgent: true (parent: {})",
+                s.parent_session_id.as_deref().unwrap_or("-")
+            );
+        }
+        let _ = writeln!(out, "{k:<10}{v}");
+    }
+    for summary in &detail.model_usage() {
+        let _ = writeln!(out, "Model:    {}", format_model_usage_summary(summary));
+    }
+    let _ = writeln!(out, "\n--- Conversation ({}) ---\n", scope.label());
+    for msg in detail.messages_in(scope) {
+        let _ = writeln!(out, "{}", format_message_header(msg, false));
+        if let Some(resp) = msg.metrics.response.as_ref() {
+            if let Some(tokens) = format_token_breakdown(resp.tokens) {
+                let _ = writeln!(out, "  Tokens: {tokens}");
+            }
+            if let Some(summary) = format_response_summary(resp) {
+                let _ = writeln!(out, "  Response: {summary}");
+            }
+        }
+        if matches!(
+            msg.kind,
+            SessionMessageKind::Skill | SessionMessageKind::ToolCall
+        ) && let Some(tool) = msg.metrics.tool.as_ref()
+            && let Some(summary) = format_tool_summary(tool)
+        {
+            let _ = writeln!(out, "  Tool: {summary}");
+        }
+        let _ = writeln!(out, "{}\n", msg.content);
+    }
+    strip_terminal_controls(&out)
+}
+
+#[must_use]
 pub fn render_mcp_table(registrations: &[&McpRegistration]) -> String {
     if registrations.is_empty() {
         return "No MCP registrations found.\n".to_owned();
@@ -310,279 +397,228 @@ pub fn render_mcp_table(registrations: &[&McpRegistration]) -> String {
     ];
     let rows: Vec<Vec<String>> = registrations
         .iter()
-        .map(|registration| {
-            let state = if !registration.valid {
-                "invalid"
-            } else if registration.enabled {
-                "enabled"
-            } else {
-                "disabled"
-            };
-            let target = registration
-                .command
-                .as_deref()
-                .or(registration.url.as_deref())
-                .unwrap_or("-");
-            let tools = if registration.tool_policy.include.is_empty() {
+        .map(|r| {
+            let target = r.command.as_deref().or(r.url.as_deref()).unwrap_or("-");
+            let tools = if r.tool_policy.include.is_empty() {
                 "runtime unknown".to_owned()
             } else {
-                format!("configured: {}", registration.tool_policy.include.len())
+                format!("configured: {}", r.tool_policy.include.len())
             };
             vec![
-                registration.selector.clone(),
-                state.to_owned(),
-                registration.transport.as_str().to_owned(),
+                r.selector.clone(),
+                mcp_state(r).to_owned(),
+                r.transport.as_str().to_owned(),
                 target.to_owned(),
                 tools,
-                registration.source.display().to_string(),
+                r.source.display().to_string(),
             ]
         })
         .collect();
     strip_terminal_controls(&render_table(&headers, &rows))
 }
 
+#[must_use]
 pub fn render_mcp_detail(detail: &McpDetail) -> String {
     render_mcp_registration_detail(&detail.registration, detail.probe.as_ref())
 }
 
-pub fn render_mcp_registration_detail(
-    registration: &McpRegistration,
-    probe: Option<&McpProbe>,
-) -> String {
-    let mut out = String::new();
-    write_mcp_registration(&mut out, registration);
+#[must_use]
+pub fn render_mcp_registration_detail(r: &McpRegistration, probe: Option<&McpProbe>) -> String {
+    let mut out = format!("MCP {}\nStatic registration metadata\n", r.selector);
+    for (k, v) in [
+        ("Provider:", r.provider.clone()),
+        ("Scope:", r.scope.clone()),
+        ("Source:", r.source.display().to_string()),
+        ("Format:", format!("{:?}", r.source_format)),
+        ("State:", mcp_state(r).to_owned()),
+        ("Transport:", r.transport.as_str().to_owned()),
+    ] {
+        let _ = writeln!(out, "  {k:<11}{v}");
+    }
+    for (k, opt) in [
+        ("Display:", r.display_name.as_deref()),
+        ("Description:", r.description.as_deref()),
+        ("Command:", r.command.as_deref()),
+        ("URL:", r.url.as_deref()),
+    ] {
+        if let Some(v) = opt {
+            let _ = writeln!(out, "  {k:<11}{v}");
+        }
+    }
+    if !r.args.is_empty() {
+        let _ = writeln!(out, "  Args:      {}", r.args.join(" "));
+    }
+    if let Some(cwd) = &r.cwd {
+        let _ = writeln!(out, "  CWD:       {}", cwd.display());
+    }
+    if !r.authentication.is_empty() {
+        let auth = r
+            .authentication
+            .iter()
+            .map(|a| {
+                a.reference
+                    .as_ref()
+                    .map_or_else(|| a.kind.clone(), |rf| format!("{} ({rf})", a.kind))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  Authentication: {auth}");
+    }
+    for (lbl, b) in [("Environment", &r.environment), ("Headers", &r.headers)] {
+        if !b.is_empty() {
+            let vals = b
+                .iter()
+                .map(|x| format!("{} ({:?})", x.name, x.source))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "  {lbl}: {vals}");
+        }
+    }
+    let timeouts: Vec<String> = [
+        ("startup", r.timeouts.startup_ms),
+        ("catalog", r.timeouts.catalog_ms),
+        ("tool", r.timeouts.tool_ms),
+    ]
+    .into_iter()
+    .filter_map(|(n, v)| v.map(|ms| format!("{n}={ms}ms")))
+    .collect();
+    if !timeouts.is_empty() {
+        let _ = writeln!(out, "  Timeouts:  {}", timeouts.join(", "));
+    }
+    for (lbl, list) in [
+        ("Configured tools:", &r.tool_policy.include),
+        ("Excluded tools:  ", &r.tool_policy.exclude),
+        ("Unnormalized keys:", &r.extra_fields),
+    ] {
+        if !list.is_empty() {
+            let _ = writeln!(out, "  {lbl} {}", list.join(", "));
+        }
+    }
+    for w in &r.warnings {
+        let _ = writeln!(out, "  Warning: {w}");
+    }
     match probe {
         None => {
             let _ = writeln!(out, "Runtime metadata: not probed");
         }
-        Some(probe) => write_mcp_probe(&mut out, probe),
+        Some(p) => write_mcp_probe(&mut out, p),
     }
     strip_terminal_controls(&out)
 }
 
-fn write_mcp_registration(out: &mut String, registration: &McpRegistration) {
-    let _ = writeln!(out, "MCP {}", registration.selector);
-    let _ = writeln!(out, "Static registration metadata");
-    let _ = writeln!(out, "  Provider:  {}", registration.provider);
-    let _ = writeln!(out, "  Scope:     {}", registration.scope);
-    let _ = writeln!(out, "  Source:    {}", registration.source.display());
-    let _ = writeln!(out, "  Format:    {:?}", registration.source_format);
-    let _ = writeln!(out, "  State:     {}", mcp_state(registration));
-    let _ = writeln!(out, "  Transport: {}", registration.transport.as_str());
-    if let Some(display_name) = &registration.display_name {
-        let _ = writeln!(out, "  Display:   {display_name}");
+fn write_mcp_probe(out: &mut String, p: &McpProbe) {
+    let _ = writeln!(out, "Runtime metadata: {} ({}ms)", p.status, p.duration_ms);
+    if let Some(proto) = &p.protocol_version {
+        let _ = writeln!(out, "  Protocol: {proto}");
     }
-    if let Some(description) = &registration.description {
-        let _ = writeln!(out, "  Description: {description}");
-    }
-    write_mcp_connection(out, registration);
-    write_mcp_registration_policy(out, registration);
-    for warning in &registration.warnings {
-        let _ = writeln!(out, "  Warning: {warning}");
-    }
-}
-
-fn write_mcp_connection(out: &mut String, registration: &McpRegistration) {
-    if let Some(command) = &registration.command {
-        let _ = writeln!(out, "  Command:   {command}");
-    }
-    if !registration.args.is_empty() {
-        let _ = writeln!(out, "  Args:      {}", registration.args.join(" "));
-    }
-    if let Some(url) = &registration.url {
-        let _ = writeln!(out, "  URL:       {url}");
-    }
-    if let Some(cwd) = &registration.cwd {
-        let _ = writeln!(out, "  CWD:       {}", cwd.display());
-    }
-    if !registration.authentication.is_empty() {
-        let values = registration
-            .authentication
-            .iter()
-            .map(|auth| {
-                auth.reference.as_ref().map_or_else(
-                    || auth.kind.clone(),
-                    |reference| format!("{} ({reference})", auth.kind),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(out, "  Authentication: {values}");
-    }
-    write_bindings(out, "Environment", &registration.environment);
-    write_bindings(out, "Headers", &registration.headers);
-    let timeouts = [
-        ("startup", registration.timeouts.startup_ms),
-        ("catalog", registration.timeouts.catalog_ms),
-        ("tool", registration.timeouts.tool_ms),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.map(|value| format!("{name}={value}ms")))
-    .collect::<Vec<_>>();
-    if !timeouts.is_empty() {
-        let _ = writeln!(out, "  Timeouts:  {}", timeouts.join(", "));
-    }
-}
-
-fn write_mcp_registration_policy(out: &mut String, registration: &McpRegistration) {
-    if !registration.tool_policy.include.is_empty() {
-        let _ = writeln!(
-            out,
-            "  Configured tools: {}",
-            registration.tool_policy.include.join(", ")
-        );
-    }
-    if !registration.tool_policy.exclude.is_empty() {
-        let _ = writeln!(
-            out,
-            "  Excluded tools:   {}",
-            registration.tool_policy.exclude.join(", ")
-        );
-    }
-    if !registration.extra_fields.is_empty() {
-        let _ = writeln!(
-            out,
-            "  Unnormalized keys: {}",
-            registration.extra_fields.join(", ")
-        );
-    }
-}
-
-fn write_mcp_probe(out: &mut String, probe: &McpProbe) {
-    let _ = writeln!(
-        out,
-        "Runtime metadata: {} ({}ms)",
-        probe.status, probe.duration_ms
-    );
-    if let Some(protocol) = &probe.protocol_version {
-        let _ = writeln!(out, "  Protocol: {protocol}");
-    }
-    if let Some(server) = &probe.server {
-        let identity = server.title.as_deref().unwrap_or(&server.name);
-        let _ = writeln!(out, "  Server:   {identity} {}", server.version);
-        if let Some(description) = &server.description {
-            let _ = writeln!(out, "  Description: {description}");
+    if let Some(srv) = &p.server {
+        let id = srv.title.as_deref().unwrap_or(&srv.name);
+        let _ = writeln!(out, "  Server:   {id} {}", srv.version);
+        if let Some(d) = &srv.description {
+            let _ = writeln!(out, "  Description: {d}");
         }
-        if let Some(website) = &server.website_url {
-            let _ = writeln!(out, "  Website: {website}");
+        if let Some(w) = &srv.website_url {
+            let _ = writeln!(out, "  Website: {w}");
         }
     }
-    if let Some(capabilities) = &probe.capabilities {
-        write_mcp_capabilities(out, capabilities);
+    if let Some(c) = &p.capabilities {
+        write_mcp_capabilities(out, c);
     }
-    if let Some(instructions) = &probe.instructions {
-        let _ = writeln!(out, "  Instructions: {instructions}");
+    if let Some(ins) = &p.instructions {
+        let _ = writeln!(out, "  Instructions: {ins}");
     }
-    write_mcp_runtime_catalogs(out, probe);
-    for warning in &probe.warnings {
-        let _ = writeln!(out, "  Warning: {warning}");
-    }
-    if let Some(error) = &probe.error {
-        let _ = writeln!(out, "  Error: {error}");
-    }
-}
-
-fn write_mcp_capabilities(out: &mut String, capabilities: &McpServerCapabilities) {
-    let mut names = Vec::new();
-    if capabilities.tools.is_some() {
-        names.push("tools");
-    }
-    if capabilities.prompts.is_some() {
-        names.push("prompts");
-    }
-    if capabilities.resources.is_some() {
-        names.push("resources");
-    }
-    if capabilities.logging {
-        names.push("logging");
-    }
-    if capabilities.completions {
-        names.push("completions");
-    }
-    if capabilities.experimental {
-        names.push("experimental");
-    }
-    let value = if names.is_empty() {
-        "none advertised".to_owned()
-    } else {
-        names.join(", ")
-    };
-    let _ = writeln!(out, "  Capabilities: {value}");
-    if !capabilities.extensions.is_empty() {
-        let _ = writeln!(out, "  Extensions: {}", capabilities.extensions.join(", "));
-    }
-}
-
-fn write_mcp_runtime_catalogs(out: &mut String, probe: &McpProbe) {
-    if !probe.tools.is_empty() {
-        let _ = writeln!(out, "Runtime tools: {}", probe.tools.len());
-        for tool in &probe.tools {
-            let state = if tool.enabled_by_registration {
+    if !p.tools.is_empty() {
+        let _ = writeln!(out, "Runtime tools: {}", p.tools.len());
+        for t in &p.tools {
+            let st = if t.enabled_by_registration {
                 "enabled"
             } else {
                 "filtered"
             };
-            let _ = writeln!(out, "  - {} [{state}]", tool.name);
-            if let Some(description) = &tool.description {
-                let _ = writeln!(out, "    {description}");
+            let _ = writeln!(out, "  - {} [{st}]", t.name);
+            if let Some(d) = &t.description {
+                let _ = writeln!(out, "    {d}");
             }
         }
     }
-    if !probe.prompts.is_empty() {
-        let _ = writeln!(out, "Runtime prompts: {}", probe.prompts.len());
-        for prompt in &probe.prompts {
-            let _ = writeln!(out, "  - {}", prompt.name);
-            if let Some(description) = &prompt.description {
-                let _ = writeln!(out, "    {description}");
+    if !p.prompts.is_empty() {
+        let _ = writeln!(out, "Runtime prompts: {}", p.prompts.len());
+        for pr in &p.prompts {
+            let _ = writeln!(out, "  - {}", pr.name);
+            if let Some(d) = &pr.description {
+                let _ = writeln!(out, "    {d}");
             }
         }
     }
-    if !probe.resources.is_empty() {
-        let _ = writeln!(out, "Runtime resources: {}", probe.resources.len());
-        for resource in &probe.resources {
-            let _ = writeln!(out, "  - {} ({})", resource.name, resource.uri);
+    if !p.resources.is_empty() {
+        let _ = writeln!(out, "Runtime resources: {}", p.resources.len());
+        for r in &p.resources {
+            let _ = writeln!(out, "  - {} ({})", r.name, r.uri);
         }
     }
-    if !probe.resource_templates.is_empty() {
+    if !p.resource_templates.is_empty() {
         let _ = writeln!(
             out,
             "Runtime resource templates: {}",
-            probe.resource_templates.len()
+            p.resource_templates.len()
         );
-        for template in &probe.resource_templates {
-            let _ = writeln!(out, "  - {} ({})", template.name, template.uri_template);
+        for t in &p.resource_templates {
+            let _ = writeln!(out, "  - {} ({})", t.name, t.uri_template);
         }
+    }
+    for w in &p.warnings {
+        let _ = writeln!(out, "  Warning: {w}");
+    }
+    if let Some(e) = &p.error {
+        let _ = writeln!(out, "  Error: {e}");
     }
 }
 
-const fn mcp_state(registration: &McpRegistration) -> &'static str {
-    if !registration.valid {
+fn write_mcp_capabilities(out: &mut String, caps: &McpServerCapabilities) {
+    let mut names = Vec::new();
+    for (cond, label) in [
+        (caps.tools.is_some(), "tools"),
+        (caps.prompts.is_some(), "prompts"),
+        (caps.resources.is_some(), "resources"),
+        (caps.logging, "logging"),
+        (caps.completions, "completions"),
+        (caps.experimental, "experimental"),
+    ] {
+        if cond {
+            names.push(label);
+        }
+    }
+    let _ = writeln!(
+        out,
+        "  Capabilities: {}",
+        if names.is_empty() {
+            "none advertised".to_owned()
+        } else {
+            names.join(", ")
+        }
+    );
+    if !caps.extensions.is_empty() {
+        let _ = writeln!(out, "  Extensions: {}", caps.extensions.join(", "));
+    }
+}
+
+const fn mcp_state(r: &McpRegistration) -> &'static str {
+    if !r.valid {
         "invalid"
-    } else if registration.enabled {
+    } else if r.enabled {
         "enabled"
     } else {
         "disabled"
     }
 }
 
-fn write_bindings(out: &mut String, label: &str, bindings: &[crate::mcp::McpValueBinding]) {
-    if bindings.is_empty() {
-        return;
-    }
-    let values = bindings
-        .iter()
-        .map(|binding| format!("{} ({:?})", binding.name, binding.source))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let _ = writeln!(out, "  {label}: {values}");
-}
-
-fn strip_terminal_controls(value: &str) -> String {
+#[must_use]
+pub fn strip_terminal_controls(value: &str) -> String {
     value
         .chars()
-        .map(|character| {
-            if character == '\n' || character == '\t' || !character.is_control() {
-                character
+        .map(|c| {
+            if c == '\n' || c == '\t' || !c.is_control() {
+                c
             } else {
                 '\u{fffd}'
             }
@@ -590,226 +626,267 @@ fn strip_terminal_controls(value: &str) -> String {
         .collect()
 }
 
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| UnicodeWidthStr::width(*header))
-        .collect();
-    for row in rows {
-        for (index, value) in row.iter().enumerate() {
-            widths[index] = widths[index].max(UnicodeWidthStr::width(value.as_str()));
-        }
+/// Visual column width excluding ANSI CSI (`\x1b[...m`) escape sequences.
+#[must_use]
+pub fn visible_width(value: &str) -> usize {
+    if !value.as_bytes().contains(&0x1b) {
+        return UnicodeWidthStr::width(value);
     }
-
-    let mut output = String::new();
-    for (index, header) in headers.iter().enumerate() {
-        if index > 0 {
-            output.push_str("  ");
-        }
-        write_cell(&mut output, header, widths[index]);
-    }
-    output.push('\n');
-    for row in rows {
-        for (index, value) in row.iter().enumerate() {
-            if index > 0 {
-                output.push_str("  ");
+    let (mut stripped, mut bytes) = (String::with_capacity(value.len()), value.as_bytes());
+    while let Some(esc) = bytes.iter().position(|b| *b == 0x1b) {
+        stripped.push_str(std::str::from_utf8(&bytes[..esc]).unwrap_or_default());
+        bytes = &bytes[esc + 1..];
+        if bytes.first() == Some(&b'[') {
+            bytes = &bytes[1..];
+            if let Some(end) = bytes.iter().position(|b| *b == b'm') {
+                bytes = &bytes[end + 1..];
+            } else {
+                break;
             }
-            write_cell(&mut output, value, widths[index]);
         }
-        output.push('\n');
     }
-    output
+    stripped.push_str(std::str::from_utf8(bytes).unwrap_or_default());
+    UnicodeWidthStr::width(stripped.as_str())
 }
 
-fn write_cell(output: &mut String, value: &str, width: usize) {
-    output.push_str(value);
-    let padding = width.saturating_sub(UnicodeWidthStr::width(value));
-    let _ = write!(output, "{:padding$}", "");
+fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(h)).collect();
+    for row in rows {
+        for (i, v) in row.iter().enumerate() {
+            widths[i] = widths[i].max(visible_width(v));
+        }
+    }
+    let mut out = String::new();
+    let write_row = |out: &mut String, cols: &[&str]| {
+        for (i, col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            out.push_str(col);
+            let _ = write!(
+                out,
+                "{:width$}",
+                "",
+                width = widths[i].saturating_sub(visible_width(col))
+            );
+        }
+        out.push('\n');
+    };
+    write_row(&mut out, headers);
+    for row in rows {
+        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+        write_row(&mut out, &refs);
+    }
+    out
 }
 
-fn project_label(path: &std::path::Path) -> String {
-    path.file_name()
-        .filter(|name| !name.is_empty())
-        .map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        )
-}
-
-fn format_age(updated_at: u64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(updated_at, |duration| duration.as_secs());
-    format!("{} ago", format_duration(now.saturating_sub(updated_at)))
-}
-
-pub fn format_duration(seconds: u64) -> String {
-    let days = seconds / 86_400;
-    let hours = seconds % 86_400 / 3_600;
-    let minutes = seconds % 3_600 / 60;
-    let seconds = seconds % 60;
-    if days > 0 {
-        format!("{days}d {hours:02}h")
-    } else if hours > 0 {
-        format!("{hours}h {minutes:02}m")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds:02}s")
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        format!("{}.{} KiB", bytes / KIB, (bytes % KIB) * 10 / KIB)
     } else {
-        format!("{seconds}s")
+        format!("{}.{} MiB", bytes / MIB, (bytes % MIB) * 10 / MIB)
     }
 }
 
+#[must_use]
+pub fn project_label(path: &Path) -> String {
+    path.file_name().filter(|n| !n.is_empty()).map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+#[must_use]
+pub fn format_age(updated_at: u64, now: u64) -> String {
+    format_duration(now.saturating_sub(updated_at))
+}
+
+#[must_use]
+pub fn format_unix_timestamp(timestamp: u64) -> String {
+    i64::try_from(timestamp)
+        .ok()
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .map_or_else(|| timestamp.to_string(), |v| v.to_rfc3339())
+}
+
+#[must_use]
+pub fn format_cost(cost: Option<f64>) -> String {
+    cost.map_or_else(|| "n/a".to_owned(), |c| format!("${c:.4}"))
+}
+
+#[must_use]
+pub fn format_duration(seconds: u64) -> String {
+    let (d, h, m, s) = (
+        seconds / 86_400,
+        seconds % 86_400 / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60,
+    );
+    if d > 0 {
+        format!("{d}d {h:02}h")
+    } else if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+#[must_use]
 pub fn format_duration_millis(milliseconds: u64) -> String {
     if milliseconds < 1_000 {
         return format!("{milliseconds}ms");
     }
-    let total_tenths = milliseconds.saturating_add(50) / 100;
-    let total_seconds = total_tenths / 10;
-    let tenths = total_tenths % 10;
-    let hours = total_seconds / 3_600;
-    let minutes = total_seconds % 3_600 / 60;
-    let seconds = total_seconds % 60;
-    if hours > 0 {
-        format!("{hours}h {minutes:02}m {seconds:02}.{tenths}s")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds:02}.{tenths}s")
+    let tenths = milliseconds.saturating_add(50) / 100;
+    let (ts, frac) = (tenths / 10, tenths % 10);
+    let (h, m, s) = (ts / 3_600, ts % 3_600 / 60, ts % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}.{frac}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}.{frac}s")
     } else {
-        format!("{seconds}.{tenths}s")
+        format!("{s}.{frac}s")
     }
 }
 
+#[must_use]
 pub fn format_count(value: u64) -> String {
     let digits = value.to_string();
-    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            formatted.push(',');
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
         }
-        formatted.push(digit);
+        out.push(ch);
     }
-    formatted
+    out
 }
 
+#[must_use]
 pub fn format_token_breakdown(usage: TokenUsage) -> Option<String> {
     let mut parts = Vec::new();
-    for (label, value) in [
+    for (lbl, val) in [
         ("input", usage.input),
         ("output", usage.output),
         ("cache read", usage.cache_read),
     ] {
-        if let Some(value) = value {
-            parts.push(format!("{label} {}", format_count(value)));
+        if let Some(v) = val {
+            parts.push(format!("{lbl} {}", format_count(v)));
         }
     }
-    if let Some(cache_write) = usage.cache_write {
-        let mut detail = Vec::new();
-        for (label, value) in [("5m", usage.cache_write_5m), ("1h", usage.cache_write_1h)] {
-            if let Some(value) = value {
-                detail.push(format!("{label} {}", format_count(value)));
-            }
-        }
-        let detail = if detail.is_empty() {
+    if let Some(cw) = usage.cache_write {
+        let detail: Vec<_> = [("5m", usage.cache_write_5m), ("1h", usage.cache_write_1h)]
+            .into_iter()
+            .filter_map(|(l, v)| v.map(|n| format!("{l} {}", format_count(n))))
+            .collect();
+        let suffix = if detail.is_empty() {
             String::new()
         } else {
             format!(" ({})", detail.join(" · "))
         };
-        parts.push(format!("cache write {}{detail}", format_count(cache_write)));
+        parts.push(format!("cache write {}{suffix}", format_count(cw)));
     }
-    for (label, value) in [("reasoning", usage.reasoning), ("tool", usage.tool)] {
-        if let Some(value) = value {
-            parts.push(format!("{label} {}", format_count(value)));
+    for (lbl, val) in [("reasoning", usage.reasoning), ("tool", usage.tool)] {
+        if let Some(v) = val {
+            parts.push(format!("{lbl} {}", format_count(v)));
         }
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-pub fn format_response_header_metrics(response: &ResponseMetrics) -> Vec<String> {
+#[must_use]
+pub fn format_response_header_metrics(r: &ResponseMetrics) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(duration_ms) = response.duration_ms {
-        parts.push(format_duration_millis(duration_ms));
+    if let Some(ms) = r.duration_ms {
+        parts.push(format_duration_millis(ms));
     }
-    if let Some(tokens) = response.tokens.total {
-        parts.push(format!("{} tokens", format_count(tokens)));
+    if let Some(t) = r.tokens.total {
+        parts.push(format!("{} tokens", format_count(t)));
     }
-    if let Some(cost) = response.cost_usd {
-        parts.push(format!("${cost:.4}"));
+    if let Some(c) = r.cost_usd {
+        parts.push(format!("${c:.4}"));
     }
     parts
 }
 
-pub fn format_response_summary(response: &ResponseMetrics) -> Option<String> {
+#[must_use]
+pub fn format_response_summary(r: &ResponseMetrics) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(status) = response_status(response) {
-        parts.push(format!("status {status}"));
+    if let Some(s) = response_status(r) {
+        parts.push(format!("status {s}"));
     }
-    if let Some(reason) = response.finish_reason.as_deref() {
-        parts.push(format!("stop reason {reason}"));
+    if let Some(fr) = r.finish_reason.as_deref() {
+        parts.push(format!("stop reason {fr}"));
     }
-    if let Some(ttft) = response.time_to_first_token_ms {
+    if let Some(ttft) = r.time_to_first_token_ms {
         parts.push(format!("TTFT {}", format_duration_millis(ttft)));
     }
-    if let Some(retries) = response.retry_count {
+    if let Some(retries) = r.retry_count {
         parts.push(format!("retries {}", format_count(retries)));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-pub fn format_tool_summary(tool: &ToolMetrics) -> Option<String> {
+#[must_use]
+pub fn format_tool_summary(t: &ToolMetrics) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(status) = tool.status.as_deref() {
-        parts.push(status.to_owned());
+    if let Some(s) = t.status.as_deref() {
+        parts.push(s.to_owned());
     }
-    if let Some(duration_ms) = tool.duration_ms {
-        parts.push(format_duration_millis(duration_ms));
+    if let Some(ms) = t.duration_ms {
+        parts.push(format_duration_millis(ms));
     }
-    if let Some(exit_code) = tool.exit_code {
-        parts.push(format!("exit {exit_code}"));
+    if let Some(ec) = t.exit_code {
+        parts.push(format!("exit {ec}"));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-pub fn format_metric_error(error: &MetricError) -> String {
-    error.code.as_deref().map_or_else(
-        || error.message.clone(),
-        |code| format!("{code} · {}", error.message),
-    )
+#[must_use]
+pub fn format_metric_error(e: &MetricError) -> String {
+    e.code
+        .as_deref()
+        .map_or_else(|| e.message.clone(), |c| format!("{c} · {}", e.message))
 }
 
-pub fn format_model_usage_summary(summary: &ModelUsageSummary) -> String {
+#[must_use]
+pub fn format_model_usage_summary(s: &ModelUsageSummary) -> String {
     let mut parts = vec![
-        summary.model.clone(),
-        format!("{} responses", format_count(summary.responses)),
+        s.model.clone(),
+        format!("{} responses", format_count(s.responses)),
     ];
-    if let Some(duration_ms) = summary.duration_ms {
-        parts.push(format!("duration {}", format_duration_millis(duration_ms)));
+    if let Some(ms) = s.duration_ms {
+        parts.push(format!("duration {}", format_duration_millis(ms)));
     }
-    if let Some(ttft) = summary.average_time_to_first_token_ms {
+    if let Some(ttft) = s.average_time_to_first_token_ms {
         parts.push(format!("avg TTFT {}", format_duration_millis(ttft)));
     }
-    if let Some(tokens) = summary.tokens.total {
-        parts.push(format!("{} tokens", format_count(tokens)));
+    if let Some(t) = s.tokens.total {
+        parts.push(format!("{} tokens", format_count(t)));
     }
-    if let Some(cost) = summary.cost_usd {
-        parts.push(format!("${cost:.4}"));
+    if let Some(c) = s.cost_usd {
+        parts.push(format!("${c:.4}"));
     }
-    if let Some(retries) = summary.retry_count {
-        parts.push(format!("{} retries", format_count(retries)));
+    if let Some(r) = s.retry_count {
+        parts.push(format!("{} retries", format_count(r)));
     }
-    if summary.errors > 0 {
-        parts.push(format!("{} errors", format_count(summary.errors)));
+    if s.errors > 0 {
+        parts.push(format!("{} errors", format_count(s.errors)));
     }
     parts.join(" · ")
 }
 
-pub const TOOL_TOKEN_ACCOUNTING_NOTE: &str =
-    "Token accounting: provider response totals only; no per-call token value is persisted.";
-
-fn response_status(response: &ResponseMetrics) -> Option<&'static str> {
-    if response.error.is_some() {
+fn response_status(r: &ResponseMetrics) -> Option<&'static str> {
+    if r.error.is_some() {
         return Some("error");
     }
-    let reason = response.finish_reason.as_deref()?.to_ascii_lowercase();
-    match reason.as_str() {
+    match r.finish_reason.as_deref()?.to_ascii_lowercase().as_str() {
         "task_complete" | "complete" | "completed" | "stop" | "end_turn" | "success" => {
             Some("completed")
         }
@@ -822,6 +899,78 @@ fn response_status(response: &ResponseMetrics) -> Option<&'static str> {
         "cancelled" | "canceled" => Some("cancelled"),
         _ => None,
     }
+}
+
+#[must_use]
+pub fn render_doctor_report(r: &DoctorReport<'_>) -> String {
+    let mut out = String::from("mena doctor — local environment check\n\n");
+    let _ = writeln!(
+        out,
+        "Config:   {} ({})",
+        r.config_path.display(),
+        if r.config_exists {
+            "present"
+        } else {
+            "default (run `mena config init`)"
+        }
+    );
+    let ready: Vec<&str> = r
+        .installed
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(k, _)| k.slug())
+        .collect();
+    let missing: Vec<&str> = r
+        .installed
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(k, _)| k.slug())
+        .collect();
+    let _ = writeln!(
+        out,
+        "Agents:   {} ready ({})",
+        ready.len(),
+        if ready.is_empty() {
+            "none".to_owned()
+        } else {
+            ready.join(", ")
+        }
+    );
+    if !missing.is_empty() {
+        let _ = writeln!(out, "Missing:  {}", missing.join(", "));
+    }
+    let _ = writeln!(out, "Live:     {} running process(es)", r.live_count);
+    let total_sessions: usize = r.sessions_by_provider.iter().map(|(_, c)| *c).sum();
+    let breakdown: Vec<_> = r
+        .sessions_by_provider
+        .iter()
+        .filter(|(_, c)| *c > 0)
+        .map(|(p, c)| format!("{p}={c}"))
+        .collect();
+    let _ = writeln!(
+        out,
+        "Sessions: {total_sessions} ({})",
+        if breakdown.is_empty() {
+            "none".to_owned()
+        } else {
+            breakdown.join(", ")
+        }
+    );
+    let _ = writeln!(out, "Skills:   {}", r.skill_count);
+    let (en, dis, inv) = r.mcp_counts;
+    let _ = writeln!(
+        out,
+        "MCP:      {} total (enabled {en}, disabled {dis}, invalid {inv})",
+        en + dis + inv
+    );
+    let _ = writeln!(out, "Memories: {}", r.memory_count);
+    if !r.session_warnings.is_empty() {
+        let _ = writeln!(out, "\nWarnings ({}):", r.session_warnings.len());
+        for w in r.session_warnings {
+            let _ = writeln!(out, "  - {w}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]

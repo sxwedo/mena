@@ -16,6 +16,7 @@ mena mcp --json
 mena mcp --provider codex --scope project
 mena mcp --source .codex/config.toml
 mena mcp --provider codex open codegraph
+mena mcp --provider codex toggle codegraph [--json]
 
 mena mcp --provider codex inspect codegraph
 mena mcp --provider codex inspect codegraph --json
@@ -34,6 +35,7 @@ mena mcp --provider codex inspect codegraph --probe --timeout 15
 - `Enter`：切换全屏 Spotlight 检查器；
 - `o`：打开当前注册的准确来源文件并定位到定义行；
 - `e`：暂停浏览器，通过 `$VISUAL`、`$EDITOR` 或终端编辑器编辑该定义；
+- `t`：对可写的 TOML / JSON 注册原地切换启用或禁用状态；
 - `d`：预览精确目标，经小写 `y` 确认后从原生配置中永久删除可写注册；
 - `p`：先展示 probe 将启动的确切内容——selector、源文件和命令或 URL——
   再由小写 `y` 确认；probe 在工作线程运行，列表仍可继续操作；即使选择移动，
@@ -78,8 +80,9 @@ JSON 来源：重新读取并校验原生文件，只移除选中注册，清理
 保留无关数据，并以保留权限的原子替换写回。JSONC、YAML、Plugin 与 managed 来源会
 安全拒绝，因为自动重写无法可靠保留注释或所有权语义；可用 `e` 明确手工编辑。
 
-编辑或删除文件不会强制已运行客户端重新加载；必要时请使用该客户端自己的 reload
-或重启机制。
+编辑、开关或删除文件不会强制已运行客户端重新加载；必要时请使用该客户端自己的
+reload 或重启机制。`mena mcp toggle <name>` 与 TUI 中的 `t` 共用同一份可写源校验（`edit.rs`），
+会保留无关字段及原子文件权限，并在 Plugin、managed、JSONC 和 YAML 来源上安全失败（fail closed）。
 
 ## 超越左右分栏
 
@@ -222,16 +225,10 @@ MCP 功能是一个小接口、深实现的模块：
 |---|---|
 | `src/lib.rs` | CLI 参数与命令分发 |
 | `src/controller.rs` | scan/filter/inspect 编排和退出语义 |
-| `src/tui/mcp/` | 分组搜索、Spotlight 详情、来源动作、删除确认与 Probe 工作线程 |
+| `src/tui/mcp.rs` | 分组搜索、Spotlight 详情、来源/开关动作、删除确认与 Probe 集成 |
 | `src/mcp.rs` | 公共模型、排序、筛选、来源定位、变更与 probe gate |
-| `src/mcp/adapter.rs` | 闭合发现 seam 与私有连接材料 |
-| `src/mcp/adapter/edit.rs` | 来源行定位与经校验的原生 TOML/JSON 更新/删除 |
-| `src/mcp/adapter/storage.rs` | 有界读取、最近项目查找、profile 上限 |
-| `src/mcp/adapter/codex.rs` | Codex 原生 TOML 归一化 |
-| `src/mcp/adapter/json_clients.rs` | Claude、Cursor、Gemini、OpenCode、OMP、Pi 格式 |
-| `src/mcp/adapter/goose.rs` | Goose YAML Extension 归一化 |
-| `src/mcp/adapter/plugins.rs` | 已启用 Claude/Codex Plugin 的发现与路径约束 |
-| `src/mcp/adapter/common.rs` | 公共归一化、脱敏、raw/public 分离 |
+| `src/mcp/adapter.rs` | 闭合客户端发现 seam（Codex TOML、JSON/JSONC、Goose YAML、Plugin、脱敏）与私有连接材料 |
+| `src/mcp/edit.rs` | 来源行定位与经校验的原生 TOML/JSON 开关与删除 |
 | `src/mcp/probe.rs` | 显式 rmcp client、transport、目录上限、运行时模型 |
 | `src/editor.rs` | 不经过 Shell 的外部编辑器选择与启动 |
 | `src/view.rs` | 人类可读表格与 detail |

@@ -1,26 +1,21 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Result, bail};
+
+use super::cache::{CacheDelta, SessionCache};
 use super::{
     AgentSession, AssociationEvidence, DeletionSummary, SessionDetail, paths_equivalent,
-    remove_file_if_present, remove_tree_if_present, validate_deletion_targets,
-    validate_storage_identifier,
+    remove_path_if_present, validate_deletion_targets, validate_storage_identifier,
 };
+use crate::process::open_file_paths;
 use crate::{AgentKind, ProcessSnapshot};
-use anyhow::{Result, bail};
 
 mod detail;
 mod fork;
 mod storage;
 
-use crate::process::open_file_paths;
-use storage::{
-    collect_claude_artifacts, collect_codex_artifacts, collect_cursor_artifacts,
-    collect_grok_artifacts, collect_opencode_artifacts, cursor_global_storage_dirs,
-    delete_claude_index_records, delete_codex_index_records, delete_cursor_index_records,
-    grok_sessions_root, runtime_claude_session_ids, runtime_grok_session_ids, scan_claude,
-    scan_codex, scan_cursor, scan_gemini, scan_grok, scan_oh_my_pi, scan_opencode, scan_pi,
-};
+pub(super) use storage::ScanCtx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProcessEvidence {
@@ -37,7 +32,7 @@ impl ProcessEvidence {
                     || session
                         .related_paths
                         .iter()
-                        .any(|related| paths_equivalent(related, path))
+                        .any(|r| paths_equivalent(r, path))
             }
         }
     }
@@ -49,11 +44,7 @@ enum ProcessSelector {
     Path(PathBuf),
 }
 
-/// A built-in provider adapter selected without allocation or dynamic dispatch.
-///
-/// The enum is deliberately closed: adding a provider makes every capability
-/// match non-exhaustive until discovery, detail, resume, and deletion semantics
-/// have been considered.
+/// Built-in provider adapter selected statically via closed enum (no `dyn Trait`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProviderAdapter {
     ClaudeCode,
@@ -65,11 +56,11 @@ pub(super) enum ProviderAdapter {
     OhMyPi,
     Cursor,
     Grok,
+    Antigravity,
 }
 
 impl ProviderAdapter {
-    /// Providers with a native local session catalog, in stable display order.
-    pub(super) const SESSION_CATALOG: [Self; 9] = [
+    pub(super) const SESSION_CATALOG: [Self; 10] = [
         Self::Codex,
         Self::ClaudeCode,
         Self::Goose,
@@ -79,21 +70,23 @@ impl ProviderAdapter {
         Self::OhMyPi,
         Self::Cursor,
         Self::Grok,
+        Self::Antigravity,
     ];
 
     pub(super) const fn from_kind(kind: &AgentKind) -> Option<Self> {
-        match kind {
-            AgentKind::ClaudeCode => Some(Self::ClaudeCode),
-            AgentKind::Codex => Some(Self::Codex),
-            AgentKind::Goose => Some(Self::Goose),
-            AgentKind::GeminiCli => Some(Self::GeminiCli),
-            AgentKind::OpenCode => Some(Self::OpenCode),
-            AgentKind::Pi => Some(Self::Pi),
-            AgentKind::OhMyPi => Some(Self::OhMyPi),
-            AgentKind::Cursor => Some(Self::Cursor),
-            AgentKind::Grok => Some(Self::Grok),
-            AgentKind::Custom(_) => None,
-        }
+        Some(match kind {
+            AgentKind::ClaudeCode => Self::ClaudeCode,
+            AgentKind::Codex => Self::Codex,
+            AgentKind::Goose => Self::Goose,
+            AgentKind::GeminiCli => Self::GeminiCli,
+            AgentKind::OpenCode => Self::OpenCode,
+            AgentKind::Pi => Self::Pi,
+            AgentKind::OhMyPi => Self::OhMyPi,
+            AgentKind::Cursor => Self::Cursor,
+            AgentKind::Grok => Self::Grok,
+            AgentKind::Antigravity => Self::Antigravity,
+            AgentKind::Custom(_) => return None,
+        })
     }
 
     pub(super) const fn kind(self) -> AgentKind {
@@ -107,6 +100,7 @@ impl ProviderAdapter {
             Self::OhMyPi => AgentKind::OhMyPi,
             Self::Cursor => AgentKind::Cursor,
             Self::Grok => AgentKind::Grok,
+            Self::Antigravity => AgentKind::Antigravity,
         }
     }
 
@@ -122,73 +116,99 @@ impl ProviderAdapter {
         if self == Self::Grok {
             return grok_process_evidence(home, process, self);
         }
-        let (runtime_selectors, runtime_source) = match self {
-            Self::Grok => unreachable!("Grok process evidence is handled above"),
+        if self == Self::Antigravity {
+            return Ok(agy_process_evidence(home, process, self));
+        }
+        let (selectors, source) = match self {
             Self::ClaudeCode => (
-                runtime_claude_session_ids(home, process)?
+                storage::runtime_claude_session_ids(home, process)?
                     .into_iter()
                     .map(ProcessSelector::Id)
                     .collect(),
                 AssociationEvidence::NativeRuntime,
             ),
             Self::Pi | Self::OhMyPi => {
-                let root = match self {
-                    Self::Pi => home.join(".pi/agent/sessions"),
-                    Self::OhMyPi => home.join(".omp/agent/sessions"),
-                    _ => unreachable!("Pi family checked above"),
-                };
-                let resolved_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-                (
-                    open_file_paths(process.pid)
-                        .into_iter()
-                        .filter(|path| path.starts_with(&root) || path.starts_with(&resolved_root))
-                        .map(ProcessSelector::Path)
-                        .collect(),
-                    AssociationEvidence::OpenSessionFile,
-                )
+                let root = home.join(if self == Self::Pi {
+                    ".pi/agent/sessions"
+                } else {
+                    ".omp/agent/sessions"
+                });
+                let resolved = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                let paths = open_file_paths(process.pid)
+                    .into_iter()
+                    .filter(|p| p.starts_with(&root) || p.starts_with(&resolved))
+                    .map(ProcessSelector::Path)
+                    .collect();
+                (paths, AssociationEvidence::OpenSessionFile)
             }
-            Self::Codex | Self::Goose | Self::GeminiCli | Self::OpenCode | Self::Cursor => {
-                (Vec::new(), AssociationEvidence::NativeRuntime)
-            }
+            _ => (Vec::new(), AssociationEvidence::NativeRuntime),
         };
-        if !runtime_selectors.is_empty() {
-            return Ok(runtime_selectors
+        let to_ev = |selector, source| ProcessEvidence { selector, source };
+        Ok(if selectors.is_empty() {
+            self.resume_selectors(process)
                 .into_iter()
-                .map(|selector| ProcessEvidence {
-                    selector,
-                    source: runtime_source,
-                })
-                .collect());
-        }
-
-        Ok(self
-            .resume_selectors(process)
-            .into_iter()
-            .map(|id| ProcessEvidence {
-                selector: ProcessSelector::Id(id),
-                source: AssociationEvidence::ResumeArgument,
-            })
-            .collect())
+                .map(|id| to_ev(ProcessSelector::Id(id), AssociationEvidence::ResumeArgument))
+                .collect()
+        } else {
+            selectors.into_iter().map(|s| to_ev(s, source)).collect()
+        })
     }
 
     pub(super) fn discover(
         self,
-        home: &Path,
-        include_empty: bool,
-        include_archived: bool,
+        ctx: &ScanCtx<'_>,
+        cache: &SessionCache,
+        delta: &mut CacheDelta,
         sessions: &mut Vec<AgentSession>,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
         match self {
-            Self::ClaudeCode => scan_claude(home, sessions, warnings),
-            Self::Codex => scan_codex(home, sessions, warnings),
+            Self::Codex => storage::scan_jsonl(
+                ctx,
+                ".codex/sessions",
+                None,
+                &AgentKind::Codex,
+                cache,
+                delta,
+                sessions,
+                warnings,
+            ),
+            Self::ClaudeCode => storage::scan_jsonl(
+                ctx,
+                ".claude/projects",
+                Some("subagents"),
+                &AgentKind::ClaudeCode,
+                cache,
+                delta,
+                sessions,
+                warnings,
+            ),
+            Self::Pi => storage::scan_jsonl(
+                ctx,
+                ".pi/agent/sessions",
+                None,
+                &AgentKind::Pi,
+                cache,
+                delta,
+                sessions,
+                warnings,
+            ),
+            Self::OhMyPi => storage::scan_jsonl(
+                ctx,
+                ".omp/agent/sessions",
+                None,
+                &AgentKind::OhMyPi,
+                cache,
+                delta,
+                sessions,
+                warnings,
+            ),
             Self::Goose => Ok(()),
-            Self::GeminiCli => scan_gemini(home, sessions, warnings),
-            Self::OpenCode => scan_opencode(home, sessions, warnings),
-            Self::Pi => scan_pi(home, sessions, warnings),
-            Self::OhMyPi => scan_oh_my_pi(home, sessions, warnings),
-            Self::Cursor => scan_cursor(home, include_empty, include_archived, sessions, warnings),
-            Self::Grok => scan_grok(home, include_empty, sessions, warnings),
+            Self::GeminiCli => storage::scan_gemini(ctx, cache, delta, sessions, warnings),
+            Self::OpenCode => storage::scan_opencode(ctx, cache, delta, sessions, warnings),
+            Self::Cursor => storage::scan_cursor(ctx, cache, delta, sessions),
+            Self::Grok => storage::scan_grok(ctx, sessions, warnings),
+            Self::Antigravity => storage::scan_agy(ctx, cache, delta, sessions),
         }
     }
 
@@ -202,11 +222,11 @@ impl ProviderAdapter {
             Self::OpenCode => detail::opencode_detail(home, &selected.id)?,
             Self::Cursor => detail::cursor_detail(&selected.path, &selected.id)?,
             Self::Grok => detail::grok_detail(&selected.path)?,
+            Self::Antigravity => detail::agy_detail(&selected.path)?,
             Self::Goose => bail!("Goose session detail loading is not implemented"),
         };
         let mut session = selected.clone();
-        session.tokens = loaded.tokens;
-        session.cost_usd = loaded.cost_usd;
+        (session.tokens, session.cost_usd) = (loaded.tokens, loaded.cost_usd);
         Ok(SessionDetail {
             session,
             messages: loaded.messages,
@@ -220,49 +240,48 @@ impl ProviderAdapter {
         mut files: BTreeSet<PathBuf>,
     ) -> Result<DeletionSummary> {
         validate_storage_identifier(&selected.id, "session ID")?;
-        let mut directories = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
         match self {
-            Self::Codex => collect_codex_artifacts(home, selected, &mut files)?,
+            Self::Codex => storage::collect_codex_artifacts(home, selected, &mut files)?,
             Self::ClaudeCode => {
-                collect_claude_artifacts(home, selected, &mut files, &mut directories)?;
+                storage::collect_claude_artifacts(home, selected, &mut files, &mut dirs)?;
             }
             Self::OpenCode => {
-                collect_opencode_artifacts(home, selected, &mut files, &mut directories)?;
+                storage::collect_opencode_artifacts(home, selected, &mut files, &mut dirs)?;
             }
             Self::Cursor => {
-                collect_cursor_artifacts(home, selected, &mut files)?;
                 files.remove(&selected.path);
             }
-            Self::Grok => collect_grok_artifacts(selected, &mut directories),
+            Self::Grok => {
+                if let Some(p) = selected.path.parent() {
+                    dirs.insert(p.to_path_buf());
+                }
+            }
+            Self::Antigravity => {
+                storage::collect_agy_artifacts(home, selected, &mut files, &mut dirs);
+            }
             Self::GeminiCli | Self::Pi | Self::OhMyPi | Self::Goose => {}
         }
-
-        let roots = self.storage_roots(home);
-        validate_deletion_targets(&roots, &files, &directories)?;
+        validate_deletion_targets(&self.storage_roots(home), &files, &dirs)?;
         let mut trash = super::trash::TrashBatch::create(home, selected.kind.slug(), &selected.id)?;
         let index_records = match self {
-            Self::Codex => delete_codex_index_records(home, &selected.id)?,
-            Self::ClaudeCode => delete_claude_index_records(home, &selected.id)?,
-            Self::Cursor => delete_cursor_index_records(home, &selected.id, &mut trash)?,
-            Self::GeminiCli
-            | Self::OpenCode
-            | Self::Pi
-            | Self::OhMyPi
-            | Self::Goose
-            | Self::Grok => 0,
+            Self::Codex => storage::delete_codex_index_records(home, &selected.id)?,
+            Self::ClaudeCode => storage::delete_claude_index_records(home, &selected.id)?,
+            Self::Cursor => storage::delete_cursor_index_records(home, &selected.id, &mut trash)?,
+            Self::Antigravity => storage::delete_agy_index_records(home, &selected.id, &mut trash)?,
+            _ => 0,
         };
-
         let mut summary = DeletionSummary {
             index_records,
             ..DeletionSummary::default()
         };
-        for file in files {
-            remove_file_if_present(&file, &mut summary, &mut trash)?;
+        for f in files {
+            remove_path_if_present(&f, &mut summary, &mut trash)?;
         }
-        let mut directories: Vec<_> = directories.into_iter().collect();
-        directories.sort_by_key(|directory| std::cmp::Reverse(directory.components().count()));
-        for directory in directories {
-            remove_tree_if_present(&directory, &mut summary, &mut trash)?;
+        let mut sorted_dirs: Vec<_> = dirs.into_iter().collect();
+        sorted_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in sorted_dirs {
+            remove_path_if_present(&d, &mut summary, &mut trash)?;
         }
         super::trash::finish(trash)?;
         Ok(summary)
@@ -280,61 +299,78 @@ impl ProviderAdapter {
             Self::OpenCode => vec![home.join(".local/share/opencode/storage")],
             Self::Pi => vec![home.join(".pi/agent/sessions")],
             Self::OhMyPi => vec![home.join(".omp/agent/sessions")],
-            Self::Cursor => cursor_global_storage_dirs(home),
-            Self::Grok => vec![grok_sessions_root(home)],
+            Self::Cursor => storage::cursor_global_storage_dirs(home),
+            Self::Grok => vec![storage::grok_sessions_root(home, None)],
+            Self::Antigravity => {
+                let root = storage::agy_root(home);
+                vec![
+                    root.join("conversations"),
+                    root.join("brain"),
+                    root.join("presence"),
+                ]
+            }
         }
     }
 
     pub(super) fn fork_native(self, id: &str, point: &str) -> Result<NativeResumeCommand> {
-        match self {
-            Self::Codex => fork::codex(id, point),
-            _ => bail!(
+        if self == Self::Codex {
+            fork::codex(id, point)
+        } else {
+            bail!(
                 "{} has no native message-level fork route",
                 self.kind().slug()
-            ),
+            )
         }
     }
 
     pub(super) fn resume_command(self, id: &str) -> NativeResumeCommand {
-        let (program, args): (&str, Vec<String>) = match self {
-            Self::ClaudeCode => ("claude", vec!["--resume".to_owned(), id.to_owned()]),
-            Self::Codex => ("codex", vec!["resume".to_owned(), id.to_owned()]),
-            Self::Goose => (
-                "goose",
-                vec!["session".to_owned(), "resume".to_owned(), id.to_owned()],
-            ),
-            Self::GeminiCli => ("gemini", vec!["--resume".to_owned(), id.to_owned()]),
-            Self::OpenCode => ("opencode", vec!["--session".to_owned(), id.to_owned()]),
-            Self::Pi => ("pi", vec!["--session".to_owned(), id.to_owned()]),
-            Self::OhMyPi => ("omp", vec!["--resume".to_owned(), id.to_owned()]),
-            Self::Cursor => ("cursor-agent", vec!["--resume".to_owned(), id.to_owned()]),
-            Self::Grok => ("grok", vec!["--resume".to_owned(), id.to_owned()]),
+        let (prog, args): (&str, Vec<&str>) = match self {
+            Self::ClaudeCode => ("claude", vec!["--resume", id]),
+            Self::Codex => ("codex", vec!["resume", id]),
+            Self::Goose => ("goose", vec!["session", "resume", id]),
+            Self::GeminiCli => ("gemini", vec!["--resume", id]),
+            Self::OpenCode => ("opencode", vec!["--session", id]),
+            Self::Pi => ("pi", vec!["--session", id]),
+            Self::OhMyPi => ("omp", vec!["--resume", id]),
+            Self::Cursor => ("cursor-agent", vec!["--resume", id]),
+            Self::Grok => ("grok", vec!["--resume", id]),
+            Self::Antigravity => ("agy", vec!["--conversation", id]),
         };
         NativeResumeCommand {
-            program: program.to_owned(),
-            args,
+            program: prog.to_owned(),
+            args: args.into_iter().map(str::to_owned).collect(),
         }
     }
 
     fn resume_selectors(self, process: &ProcessSnapshot) -> Vec<String> {
-        let arguments = native_arguments(process);
+        let exe = process
+            .executable
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let args = process
+            .command
+            .get(usize::from(matches!(exe, "node" | "node.exe" | "bun" | "bun.exe")) + 1..)
+            .unwrap_or_default();
         let mut selectors = match self {
-            Self::Codex => arguments
+            Self::Codex => args
                 .strip_prefix(["resume".to_owned()].as_slice())
-                .and_then(|arguments| arguments.first())
-                .filter(|selector| !selector.starts_with('-'))
+                .and_then(|r| r.first())
+                .filter(|s| !s.starts_with('-'))
                 .cloned()
                 .into_iter()
                 .collect(),
             Self::ClaudeCode | Self::GeminiCli | Self::OhMyPi | Self::Cursor | Self::Goose => {
-                flag_values(arguments, "--resume")
+                flag_values(args, "--resume")
             }
-            Self::Grok => {
-                let mut values = flag_values(arguments, "--resume");
-                values.extend(flag_values(arguments, "-r"));
-                values
-            }
-            Self::OpenCode | Self::Pi => flag_values(arguments, "--session"),
+            Self::Grok => [flag_values(args, "--resume"), flag_values(args, "-r")].concat(),
+            Self::Antigravity => [
+                flag_values(args, "--conversation"),
+                flag_values(args, "--resume"),
+                flag_values(args, "-r"),
+            ]
+            .concat(),
+            Self::OpenCode | Self::Pi => flag_values(args, "--session"),
         };
         selectors.sort();
         selectors.dedup();
@@ -347,100 +383,111 @@ fn grok_process_evidence(
     process: &ProcessSnapshot,
     adapter: ProviderAdapter,
 ) -> Result<Vec<ProcessEvidence>> {
-    let runtime_ids = runtime_grok_session_ids(home, process)?;
+    let to_ev = |id, source| ProcessEvidence {
+        selector: ProcessSelector::Id(id),
+        source,
+    };
+    let runtime_ids = storage::runtime_grok_session_ids(home, process)?;
     if !runtime_ids.is_empty() {
         return Ok(runtime_ids
             .into_iter()
-            .map(|id| ProcessEvidence {
-                selector: ProcessSelector::Id(id),
-                source: AssociationEvidence::NativeRuntime,
-            })
+            .map(|id| to_ev(id, AssociationEvidence::NativeRuntime))
             .collect());
     }
-
-    let open_ids = grok_open_session_ids(home, process);
-    if !open_ids.is_empty() {
-        return Ok(open_ids
-            .into_iter()
-            .map(|id| ProcessEvidence {
-                selector: ProcessSelector::Id(id),
-                source: AssociationEvidence::OpenSessionFile,
-            })
-            .collect());
-    }
-
-    Ok(adapter
-        .resume_selectors(process)
+    let root = storage::grok_sessions_root(home, None);
+    let resolved = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut open_ids: Vec<_> = open_file_paths(process.pid)
         .into_iter()
+        .filter_map(|p| {
+            let rel = p
+                .strip_prefix(&root)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    std::fs::canonicalize(&p)
+                        .ok()
+                        .and_then(|c| c.strip_prefix(&resolved).ok().map(Path::to_path_buf))
+                })?;
+            rel.components()
+                .nth(1)?
+                .as_os_str()
+                .to_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    open_ids.sort();
+    open_ids.dedup();
+    let (ids, source) = if open_ids.is_empty() {
+        (
+            adapter.resume_selectors(process),
+            AssociationEvidence::ResumeArgument,
+        )
+    } else {
+        (open_ids, AssociationEvidence::OpenSessionFile)
+    };
+    Ok(ids.into_iter().map(|id| to_ev(id, source)).collect())
+}
+
+fn agy_process_evidence(
+    home: &Path,
+    process: &ProcessSnapshot,
+    adapter: ProviderAdapter,
+) -> Vec<ProcessEvidence> {
+    let root = storage::agy_root(home);
+    let resolved = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut open_ids: Vec<_> = open_file_paths(process.pid)
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p
+                .strip_prefix(&root)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    std::fs::canonicalize(&p)
+                        .ok()
+                        .and_then(|c| c.strip_prefix(&resolved).ok().map(Path::to_path_buf))
+                })?;
+            let mut comps = rel.components();
+            let first = comps.next()?.as_os_str().to_str()?;
+            let second = comps.next()?.as_os_str().to_str()?;
+            match first {
+                "presence" => second.strip_suffix(".lock").map(str::to_owned),
+                "brain" => (!second.is_empty()).then(|| second.to_owned()),
+                "conversations" => second.strip_suffix(".db").map(str::to_owned),
+                _ => None,
+            }
+        })
+        .collect();
+    open_ids.sort();
+    open_ids.dedup();
+    let (ids, source) = if open_ids.is_empty() {
+        (
+            adapter.resume_selectors(process),
+            AssociationEvidence::ResumeArgument,
+        )
+    } else {
+        (open_ids, AssociationEvidence::OpenSessionFile)
+    };
+    ids.into_iter()
         .map(|id| ProcessEvidence {
             selector: ProcessSelector::Id(id),
-            source: AssociationEvidence::ResumeArgument,
+            source,
         })
-        .collect())
+        .collect()
 }
 
-fn grok_open_session_ids(home: &Path, process: &ProcessSnapshot) -> Vec<String> {
-    let root = grok_sessions_root(home);
-    let resolved_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let mut ids = Vec::new();
-    for path in open_file_paths(process.pid) {
-        if let Some(id) = grok_session_id_for_open_path(&root, &resolved_root, &path) {
-            ids.push(id);
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
-fn grok_session_id_for_open_path(root: &Path, resolved_root: &Path, path: &Path) -> Option<String> {
-    let relative = path
-        .strip_prefix(root)
-        .ok()
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            std::fs::canonicalize(path).ok().and_then(|canonical| {
-                canonical
-                    .strip_prefix(resolved_root)
-                    .ok()
-                    .map(Path::to_path_buf)
-            })
-        })?;
-    let mut components = relative.components();
-    let _group = components.next()?;
-    let id = components.next()?;
-    id.as_os_str().to_str().map(str::to_owned)
-}
-
-fn native_arguments(process: &ProcessSnapshot) -> &[String] {
-    let executable = process
-        .executable
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let offset = if matches!(executable, "node" | "node.exe" | "bun" | "bun.exe") {
-        2
-    } else {
-        1
-    };
-    process.command.get(offset..).unwrap_or_default()
-}
-
-fn flag_values(arguments: &[String], flag: &str) -> Vec<String> {
-    let assigned = format!("{flag}=");
+fn flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let eq = format!("{flag}=");
     let mut values = Vec::new();
-    for (index, argument) in arguments.iter().enumerate() {
-        if argument == flag {
-            if let Some(value) = arguments
-                .get(index + 1)
-                .filter(|value| !value.starts_with('-'))
-            {
-                values.push(value.clone());
+    for (i, arg) in args.iter().enumerate() {
+        if arg == flag {
+            if let Some(v) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                values.push(v.clone());
             }
-        } else if let Some(value) = argument.strip_prefix(&assigned)
-            && !value.is_empty()
+        } else if let Some(v) = arg.strip_prefix(&eq)
+            && !v.is_empty()
         {
-            values.push(value.to_owned());
+            values.push(v.to_owned());
         }
     }
     values

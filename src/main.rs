@@ -1,5 +1,7 @@
+use std::io::IsTerminal;
+
 use anyhow::Result;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use mena::AgentArgs;
 
 #[derive(Debug, Parser)]
@@ -20,6 +22,13 @@ fn main() -> std::process::ExitCode {
 
 fn execute() -> Result<()> {
     let cli = Cli::parse();
+    if cli.args.command.is_none()
+        && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+    {
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    }
     let settings = mena::Settings::load()?;
     mena::run(cli.args, &settings)
 }
@@ -54,6 +63,8 @@ mod tests {
     #[test]
     fn documented_commands_parse() {
         for invocation in [
+            vec!["mena"],
+            vec!["mena", "doctor", "--json"],
             vec!["mena", "config", "init"],
             vec!["mena", "agent"],
             vec!["mena", "ag"],
@@ -74,7 +85,13 @@ mod tests {
                 "10",
                 "--json",
             ],
-            vec!["mena", "skills"],
+            vec!["mena", "ss", "search", "auth", "--limit", "10", "--json"],
+            vec!["mena", "ss", "inspect", "codex:123", "--all", "--json"],
+            vec!["mena", "ss", "resume", "codex:123"],
+            vec!["mena", "ss", "export", "codex:123", "-o", "out.md", "--all"],
+            vec!["mena", "ss", "trash", "list", "--json"],
+            vec!["mena", "ss", "trash", "restore", "codex:123"],
+            vec!["mena", "mcp", "toggle", "context7", "--json"],
             vec!["mena", "sk"],
             vec![
                 "mena",
@@ -135,6 +152,7 @@ mod tests {
                 "ponytail",
                 "--json",
             ],
+            vec!["mena", "skills"],
         ] {
             Cli::try_parse_from(&invocation)
                 .unwrap_or_else(|error| panic!("failed to parse {invocation:?}: {error}"));
@@ -154,7 +172,7 @@ mod tests {
         ])
         .expect("ss should parse as the sessions command");
 
-        let AgentCommand::Sessions(args) = cli.args.command else {
+        let Some(AgentCommand::Sessions(args)) = cli.args.command else {
             panic!("ss did not resolve to sessions");
         };
         assert_eq!(args.provider.as_deref(), Some("codex"));
@@ -163,7 +181,7 @@ mod tests {
         assert!(!args.include_subagents);
         let cli =
             Cli::try_parse_from(["mena", "ss", "--include-subagents"]).expect("subagent flag");
-        let AgentCommand::Sessions(args) = cli.args.command else {
+        let Some(AgentCommand::Sessions(args)) = cli.args.command else {
             panic!("expected sessions");
         };
         assert!(args.include_subagents);
@@ -173,7 +191,7 @@ mod tests {
         let cli = Cli::try_parse_from(["mena", "ag", "claude", "-n"])
             .expect("ag should parse as the agent command");
 
-        let AgentCommand::Agent(args) = cli.args.command else {
+        let Some(AgentCommand::Agent(args)) = cli.args.command else {
             panic!("ag did not resolve to agent");
         };
         assert_eq!(args.provider.as_deref(), Some("claude"));
@@ -185,7 +203,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["mena", "ps", "--json", "--verbose"]).expect("ps should parse");
 
-        let AgentCommand::Ps(args) = cli.args.command else {
+        let Some(AgentCommand::Ps(args)) = cli.args.command else {
             panic!("ps did not resolve to process listing");
         };
         assert!(args.json);
@@ -205,7 +223,7 @@ mod tests {
         ])
         .expect("sk should parse as the skills command");
 
-        let AgentCommand::Skills(args) = cli.args.command else {
+        let Some(AgentCommand::Skills(args)) = cli.args.command else {
             panic!("sk did not resolve to skills");
         };
         assert_eq!(args.provider.as_deref(), Some("claude"));
@@ -226,7 +244,7 @@ mod tests {
         ])
         .expect("ms should parse as the memories command");
 
-        let AgentCommand::Memories(args) = cli.args.command else {
+        let Some(AgentCommand::Memories(args)) = cli.args.command else {
             panic!("ms did not resolve to memories");
         };
         assert_eq!(args.provider.as_deref(), Some("claude"));
@@ -238,7 +256,7 @@ mod tests {
     fn memory_selector_and_subcommands_parse() {
         let cli = Cli::try_parse_from(["mena", "ms", "open", "codex:user:AGENTS.md"])
             .expect("memory open should parse");
-        let AgentCommand::Memories(args) = cli.args.command else {
+        let Some(AgentCommand::Memories(args)) = cli.args.command else {
             panic!("ms did not resolve to memories");
         };
         let Some(mena::MemorySubcommand::Open { name }) = args.command else {
@@ -265,7 +283,7 @@ mod tests {
         ])
         .expect("MCP inspection should parse");
 
-        let AgentCommand::Mcp(args) = cli.args.command else {
+        let Some(AgentCommand::Mcp(args)) = cli.args.command else {
             panic!("mcp did not resolve to the MCP catalog command");
         };
         assert_eq!(args.provider.as_deref(), Some("codex"));

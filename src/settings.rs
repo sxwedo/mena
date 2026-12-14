@@ -56,18 +56,14 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 /// Top-level mena configuration.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Settings {
-    /// Custom developer-agent configuration.
     #[serde(default)]
     pub agent: AgentSettings,
-    /// Terminal interface configuration.
     #[serde(default, skip_serializing_if = "UiSettings::is_default")]
     pub ui: UiSettings,
 }
 
-/// `[ui]` terminal interface configuration.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UiSettings {
-    /// Session detail popup configuration.
     #[serde(default)]
     pub session_detail: SessionDetailSettings,
 }
@@ -78,146 +74,107 @@ impl UiSettings {
     }
 }
 
-/// `[ui.session_detail]` configuration.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SessionDetailSettings {
-    /// Colors used by the session detail popup.
     #[serde(default)]
     pub colors: SessionDetailColorSettings,
 }
 
-/// `[ui.session_detail.colors]` configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct SessionDetailColorSettings {
-    pub border: ConfigColor,
-    pub popup_title: ConfigColor,
-    pub metadata_key: ConfigColor,
-    pub metadata_value: ConfigColor,
-    pub conversation_header: ConfigColor,
-    pub empty_text: ConfigColor,
-    pub status_success: ConfigColor,
-    pub status_error: ConfigColor,
-    pub footer_key: ConfigColor,
-    pub footer_text: ConfigColor,
-    pub footer_separator: ConfigColor,
-    pub user_header: ConfigColor,
-    pub user_content: ConfigColor,
-    pub assistant_header: ConfigColor,
-    pub assistant_content: ConfigColor,
-    pub skill_header: ConfigColor,
-    pub skill_content: ConfigColor,
-    pub tool_call_header: ConfigColor,
-    pub tool_call_content: ConfigColor,
-    pub tool_result_header: ConfigColor,
-    pub tool_result_content: ConfigColor,
-    pub system_header: ConfigColor,
-    pub system_content: ConfigColor,
-    pub error_header: ConfigColor,
-    pub error_content: ConfigColor,
-}
-
-impl Default for SessionDetailColorSettings {
-    fn default() -> Self {
-        Self {
-            border: ConfigColor::Rgb(0x7c, 0xa7, 0xd9),
-            popup_title: ConfigColor::Rgb(0xe1, 0xe6, 0xeb),
-            metadata_key: ConfigColor::Rgb(0x7c, 0xa7, 0xd9),
-            metadata_value: ConfigColor::Rgb(0xa8, 0xb0, 0xba),
-            conversation_header: ConfigColor::Rgb(0x7c, 0xa7, 0xd9),
-            empty_text: ConfigColor::Rgb(0x73, 0x7d, 0x89),
-            status_success: ConfigColor::Rgb(0x86, 0xb9, 0x8c),
-            status_error: ConfigColor::Rgb(0xd9, 0x7b, 0x84),
-            footer_key: ConfigColor::Rgb(0x7c, 0xa7, 0xd9),
-            footer_text: ConfigColor::Rgb(0xa8, 0xb0, 0xba),
-            footer_separator: ConfigColor::Rgb(0x34, 0x3d, 0x49),
-            user_header: ConfigColor::Rgb(0xd3, 0xaa, 0x6e),
-            user_content: ConfigColor::Rgb(0xe1, 0xe6, 0xeb),
-            assistant_header: ConfigColor::Rgb(0x7c, 0xa7, 0xd9),
-            assistant_content: ConfigColor::Rgb(0xe1, 0xe6, 0xeb),
-            skill_header: ConfigColor::Rgb(0xa9, 0x9b, 0xcb),
-            skill_content: ConfigColor::Rgb(0xa8, 0xb0, 0xba),
-            tool_call_header: ConfigColor::Rgb(0x79, 0xb8, 0xc7),
-            tool_call_content: ConfigColor::Rgb(0xa8, 0xb0, 0xba),
-            tool_result_header: ConfigColor::Rgb(0x79, 0xb8, 0xc7),
-            tool_result_content: ConfigColor::Rgb(0xa8, 0xb0, 0xba),
-            system_header: ConfigColor::Rgb(0x73, 0x7d, 0x89),
-            system_content: ConfigColor::Rgb(0x73, 0x7d, 0x89),
-            error_header: ConfigColor::Rgb(0xd9, 0x7b, 0x84),
-            error_content: ConfigColor::Rgb(0xd9, 0x7b, 0x84),
+macro_rules! define_detail_colors {
+    ($( $field:ident : ($r:expr, $g:expr, $b:expr) ),+ $(,)?) => {
+        /// `[ui.session_detail.colors]` configuration.
+        #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+        #[serde(default)]
+        pub struct SessionDetailColorSettings { $(pub $field: ConfigColor,)+ }
+        impl Default for SessionDetailColorSettings {
+            fn default() -> Self { Self { $($field: ConfigColor::Rgb($r, $g, $b),)+ } }
         }
-    }
+    };
 }
 
-/// A terminal color accepted by mena configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigColor {
-    Reset,
-    Black,
-    Red,
-    Green,
-    Yellow,
-    Blue,
-    Magenta,
-    Cyan,
-    Gray,
-    DarkGray,
-    LightRed,
-    LightGreen,
-    LightYellow,
-    LightBlue,
-    LightMagenta,
-    LightCyan,
-    White,
-    Indexed(u8),
-    Rgb(u8, u8, u8),
+define_detail_colors!(
+    border: (0x7c, 0xa7, 0xd9),
+    popup_title: (0xe1, 0xe6, 0xeb),
+    metadata_key: (0x7c, 0xa7, 0xd9),
+    metadata_value: (0xa8, 0xb0, 0xba),
+    conversation_header: (0x7c, 0xa7, 0xd9),
+    empty_text: (0x73, 0x7d, 0x89),
+    status_success: (0x86, 0xb9, 0x8c),
+    status_error: (0xd9, 0x7b, 0x84),
+    footer_key: (0x7c, 0xa7, 0xd9),
+    footer_text: (0xa8, 0xb0, 0xba),
+    footer_separator: (0x34, 0x3d, 0x49),
+    user_header: (0xd3, 0xaa, 0x6e),
+    user_content: (0xe1, 0xe6, 0xeb),
+    assistant_header: (0x7c, 0xa7, 0xd9),
+    assistant_content: (0xe1, 0xe6, 0xeb),
+    skill_header: (0xa9, 0x9b, 0xcb),
+    skill_content: (0xa8, 0xb0, 0xba),
+    tool_call_header: (0x79, 0xb8, 0xc7),
+    tool_call_content: (0xa8, 0xb0, 0xba),
+    tool_result_header: (0x79, 0xb8, 0xc7),
+    tool_result_content: (0xa8, 0xb0, 0xba),
+    system_header: (0x73, 0x7d, 0x89),
+    system_content: (0x73, 0x7d, 0x89),
+    error_header: (0xd9, 0x7b, 0x84),
+    error_content: (0xd9, 0x7b, 0x84),
+);
+
+macro_rules! define_colors {
+    ($($var:ident => $name:literal),+ $(,)?) => {
+        /// A terminal color accepted by mena configuration.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ConfigColor { $($var,)+ Indexed(u8), Rgb(u8, u8, u8) }
+        const NAMED_COLORS: &[(&str, ConfigColor)] = &[
+            $(($name, ConfigColor::$var),)+
+            ("default", ConfigColor::Reset), ("grey", ConfigColor::Gray), ("dark-grey", ConfigColor::DarkGray),
+        ];
+        impl ConfigColor {
+            #[must_use]
+            pub(crate) const fn to_ratatui(self) -> ratatui::style::Color {
+                use ratatui::style::Color;
+                match self {
+                    $(Self::$var => Color::$var,)+
+                    Self::Indexed(i) => Color::Indexed(i),
+                    Self::Rgb(r, g, b) => Color::Rgb(r, g, b),
+                }
+            }
+        }
+    };
 }
+
+define_colors!(
+    Reset => "reset", Black => "black", Red => "red", Green => "green", Yellow => "yellow",
+    Blue => "blue", Magenta => "magenta", Cyan => "cyan", Gray => "gray", DarkGray => "dark-gray",
+    LightRed => "light-red", LightGreen => "light-green", LightYellow => "light-yellow",
+    LightBlue => "light-blue", LightMagenta => "light-magenta", LightCyan => "light-cyan", White => "white"
+);
 
 impl FromStr for ConfigColor {
     type Err = String;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
-        let named = match normalized.as_str() {
-            "reset" | "default" => Some(Self::Reset),
-            "black" => Some(Self::Black),
-            "red" => Some(Self::Red),
-            "green" => Some(Self::Green),
-            "yellow" => Some(Self::Yellow),
-            "blue" => Some(Self::Blue),
-            "magenta" => Some(Self::Magenta),
-            "cyan" => Some(Self::Cyan),
-            "gray" | "grey" => Some(Self::Gray),
-            "dark-gray" | "dark-grey" => Some(Self::DarkGray),
-            "light-red" => Some(Self::LightRed),
-            "light-green" => Some(Self::LightGreen),
-            "light-yellow" => Some(Self::LightYellow),
-            "light-blue" => Some(Self::LightBlue),
-            "light-magenta" => Some(Self::LightMagenta),
-            "light-cyan" => Some(Self::LightCyan),
-            "white" => Some(Self::White),
-            _ => None,
-        };
-        if let Some(color) = named {
-            return Ok(color);
+        let norm = value.trim().to_ascii_lowercase().replace('_', "-");
+        if let Some((_, c)) = NAMED_COLORS.iter().find(|(n, _)| *n == norm) {
+            return Ok(*c);
         }
-        if let Some(index) = normalized
+        if let Some(i) = norm
             .strip_prefix("ansi:")
-            .or_else(|| normalized.strip_prefix("indexed:"))
+            .or_else(|| norm.strip_prefix("indexed:"))
         {
-            return index
+            return i
                 .parse::<u8>()
                 .map(Self::Indexed)
                 .map_err(|_| invalid_color(value));
         }
-        if let Some(hex) = normalized.strip_prefix('#')
+        if let Some(hex) = norm.strip_prefix('#')
             && hex.len() == 6
             && hex.is_ascii()
         {
-            let red = u8::from_str_radix(&hex[0..2], 16).map_err(|_| invalid_color(value))?;
-            let green = u8::from_str_radix(&hex[2..4], 16).map_err(|_| invalid_color(value))?;
-            let blue = u8::from_str_radix(&hex[4..6], 16).map_err(|_| invalid_color(value))?;
-            return Ok(Self::Rgb(red, green, blue));
+            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| invalid_color(value))?;
+            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| invalid_color(value))?;
+            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| invalid_color(value))?;
+            return Ok(Self::Rgb(r, g, b));
         }
         Err(invalid_color(value))
     }
@@ -228,54 +185,35 @@ fn invalid_color(value: &str) -> String {
 }
 
 impl fmt::Display for ConfigColor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Reset => formatter.write_str("reset"),
-            Self::Black => formatter.write_str("black"),
-            Self::Red => formatter.write_str("red"),
-            Self::Green => formatter.write_str("green"),
-            Self::Yellow => formatter.write_str("yellow"),
-            Self::Blue => formatter.write_str("blue"),
-            Self::Magenta => formatter.write_str("magenta"),
-            Self::Cyan => formatter.write_str("cyan"),
-            Self::Gray => formatter.write_str("gray"),
-            Self::DarkGray => formatter.write_str("dark-gray"),
-            Self::LightRed => formatter.write_str("light-red"),
-            Self::LightGreen => formatter.write_str("light-green"),
-            Self::LightYellow => formatter.write_str("light-yellow"),
-            Self::LightBlue => formatter.write_str("light-blue"),
-            Self::LightMagenta => formatter.write_str("light-magenta"),
-            Self::LightCyan => formatter.write_str("light-cyan"),
-            Self::White => formatter.write_str("white"),
-            Self::Indexed(index) => write!(formatter, "ansi:{index}"),
-            Self::Rgb(red, green, blue) => write!(formatter, "#{red:02x}{green:02x}{blue:02x}"),
+            Self::Indexed(i) => write!(f, "ansi:{i}"),
+            Self::Rgb(r, g, b) => write!(f, "#{r:02x}{g:02x}{b:02x}"),
+            _ => f.write_str(
+                NAMED_COLORS
+                    .iter()
+                    .find_map(|(n, c)| (c == self).then_some(*n))
+                    .unwrap_or("reset"),
+            ),
         }
     }
 }
 
 impl Serialize for ConfigColor {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
     }
 }
 
 impl<'de> Deserialize<'de> for ConfigColor {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        value.parse().map_err(de::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(d)?.parse().map_err(de::Error::custom)
     }
 }
 
 /// `[agent]` configuration section.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct AgentSettings {
-    /// Named custom process recognizers and optional resume commands.
     #[serde(default)]
     pub custom: BTreeMap<String, CustomAgentSettings>,
 }
@@ -283,13 +221,10 @@ pub struct AgentSettings {
 /// One custom developer-agent process recognizer.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CustomAgentSettings {
-    /// Exact executable basenames, for example `my-agent`.
     #[serde(default)]
     pub executables: Vec<String>,
-    /// Substrings that must all occur in the process argv.
     #[serde(default)]
     pub command_contains: Vec<String>,
-    /// Native argv used to resume; `{session}` is replaced without invoking a shell.
     #[serde(default)]
     pub resume: Vec<String>,
 }
@@ -303,23 +238,24 @@ impl Settings {
     pub fn load() -> Result<Self> {
         let path = config_path();
         let contents = match fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
         };
-        parse_settings(&contents, &path)
+        toml::from_str(&contents).with_context(|| format!("failed to parse {}", path.display()))
     }
 }
 
-/// Resolve the mena config directory (`~/.config/mena`).
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    config_base_dir().join("mena")
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mena")
 }
 
-/// Resolve the mena config file (`~/.config/mena/config.toml`).
 #[must_use]
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
@@ -344,29 +280,16 @@ pub fn ensure_default_config() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn config_base_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn parse_settings(contents: &str, path: &Path) -> Result<Settings> {
-    toml::from_str(contents).with_context(|| format!("failed to parse {}", path.display()))
-}
-
 #[cfg(unix)]
 fn write_private(path: &Path, contents: &str) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = fs::OpenOptions::new()
+    let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
         .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(contents.as_bytes())
+    f.write_all(contents.as_bytes())
         .with_context(|| format!("failed to write {}", path.display()))
 }
 

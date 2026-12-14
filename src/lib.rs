@@ -16,11 +16,13 @@ mod tui;
 pub mod ui;
 mod view;
 
-use anyhow::Result;
+use std::io::IsTerminal;
+
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 pub use mcp::{
-    McpAuthentication, McpCatalog, McpConfigPatch, McpDetail, McpListCapability, McpProbe,
-    McpProbeStatus, McpPromptArgument, McpRegistration, McpResourceCapability, McpRuntimePrompt,
+    McpAuthentication, McpCatalog, McpDetail, McpListCapability, McpProbe, McpProbeStatus,
+    McpPromptArgument, McpRegistration, McpResourceCapability, McpRuntimePrompt,
     McpRuntimeResource, McpRuntimeResourceTemplate, McpRuntimeTool, McpServerCapabilities,
     McpServerIdentity, McpSourceFormat, McpTimeouts, McpToolAnnotations, McpToolPolicy,
     McpTransport, McpValueBinding, McpValueSource,
@@ -29,13 +31,12 @@ pub use memory::{MemoryCatalog, MemoryDetail, MemoryFile};
 pub use process::{AgentKind, ProcessSnapshot};
 pub use settings::Settings;
 pub use skill::{AgentSkill, SkillCatalog, SkillDetail};
-use tui::common::Surface;
 
 /// Mena command-line arguments.
 #[derive(Debug, Args)]
 pub struct AgentArgs {
     #[command(subcommand)]
-    pub command: AgentCommand,
+    pub command: Option<AgentCommand>,
 }
 
 /// Local developer-agent process and session operations.
@@ -62,6 +63,15 @@ pub enum AgentCommand {
     /// Inspect, edit, or delete agent memory files
     #[command(visible_alias = "ms")]
     Memories(MemoriesArgs),
+    /// Check local agent installations, catalogs, live processes, and warnings
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct DoctorArgs {
+    /// Emit stable machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Default, Args)]
@@ -112,7 +122,7 @@ pub enum ConfigCommand {
 }
 #[derive(Debug, Clone, Args)]
 pub struct AgentLaunchArgs {
-    /// Provider to launch (claude, codex, goose, gemini, grok, opencode, pi, omp, cursor, or custom)
+    /// Provider to launch (claude, codex, goose, gemini, grok, opencode, pi, omp, cursor, agy, or custom)
     pub provider: Option<String>,
     /// Force launching a fresh new session
     #[arg(long, short = 'n')]
@@ -140,7 +150,7 @@ pub struct PsArgs {
 pub struct SessionsArgs {
     #[command(subcommand)]
     pub command: Option<SessionSubcommand>,
-    /// Filter by provider: claude, codex, cursor, gemini, goose, grok, opencode, pi, or omp
+    /// Filter by provider: claude, codex, cursor, gemini, goose, grok, opencode, pi, omp, or agy
     #[arg(long)]
     pub provider: Option<String>,
     /// Show only the most recently updated N sessions
@@ -189,6 +199,64 @@ pub enum SessionSubcommand {
         /// Confirmation token from a preview. Omit to print the preview
         #[arg(long)]
         yes: Option<String>,
+    },
+    /// Search saved transcripts concurrently for a query string
+    Search {
+        /// Case-insensitive text query
+        query: String,
+        /// Maximum number of matching sessions to return
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+        /// Emit stable machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect one saved session and its conversation messages
+    Inspect {
+        /// Saved-session target (`provider:session-id`) or unique session ID
+        target: String,
+        /// Include tool calls, thinking traces, and secondary events
+        #[arg(long)]
+        all: bool,
+        /// Emit stable machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume one saved session directly in its project directory
+    Resume {
+        /// Saved-session target (`provider:session-id`) or unique session ID
+        target: String,
+    },
+    /// Export one saved session to Markdown
+    Export {
+        /// Saved-session target (`provider:session-id`) or unique session ID
+        target: String,
+        /// Output file path (defaults to `<session>.md` in the current directory)
+        #[arg(long, short = 'o')]
+        out: Option<std::path::PathBuf>,
+        /// Include tool calls, thinking traces, and secondary events
+        #[arg(long)]
+        all: bool,
+    },
+    /// List or restore trashed sessions
+    Trash {
+        #[command(subcommand)]
+        command: TrashCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TrashCommand {
+    /// List sessions currently held in mena's trash
+    List {
+        /// Emit stable machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put a trashed session back. Refuses to overwrite an existing file
+    Restore {
+        /// `provider:session-id` or the trash directory name
+        target: String,
     },
 }
 
@@ -264,85 +332,49 @@ pub enum McpSubcommand {
         /// MCP server name or provider:scope:name selector
         name: String,
     },
+    /// Enable or disable an editable MCP server registration
+    Toggle {
+        /// MCP server name or provider:scope:name selector
+        name: String,
+        /// Emit stable machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Execute one `mena` command.
 ///
 /// # Errors
 ///
-/// Returns an actionable error when discovery fails, a target is ambiguous, or
+/// Returns an error when discovery fails, a target is ambiguous, or
 /// an operation is unsupported by the selected agent.
 pub fn run(args: AgentArgs, settings: &Settings) -> Result<()> {
-    if !matches!(&args.command, AgentCommand::Config { .. }) {
+    if !matches!(&args.command, Some(AgentCommand::Config { .. })) {
         process::validate_custom_agents(&settings.agent.custom)?;
     }
     match args.command {
-        AgentCommand::Config { command } => match command {
+        None => {
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                controller::run_unified_tui(settings)
+            } else {
+                bail!("no command provided on a non-interactive stream; run `mena --help`")
+            }
+        }
+        Some(AgentCommand::Config { command }) => match command {
             ConfigCommand::Init => {
                 let path = settings::ensure_default_config()?;
                 ui::success(format!("created {} (mode 0600)", path.display()));
                 Ok(())
             }
         },
-        AgentCommand::Agent(args) => controller::run_agent(&args, settings),
-        AgentCommand::Ps(args) => controller::run_ps(&args, settings),
-        AgentCommand::Sessions(args) => browse_surfaces(
-            Surface::Sessions,
-            settings,
-            &args,
-            &SkillsArgs::default(),
-            &McpArgs::default(),
-            &MemoriesArgs::default(),
-        ),
-        AgentCommand::Skills(args) => browse_surfaces(
-            Surface::Skills,
-            settings,
-            &SessionsArgs::default(),
-            &args,
-            &McpArgs::default(),
-            &MemoriesArgs::default(),
-        ),
-        AgentCommand::Mcp(args) => browse_surfaces(
-            Surface::Mcp,
-            settings,
-            &SessionsArgs::default(),
-            &SkillsArgs::default(),
-            &args,
-            &MemoriesArgs::default(),
-        ),
-        AgentCommand::Memories(args) => browse_surfaces(
-            Surface::Memories,
-            settings,
-            &SessionsArgs::default(),
-            &SkillsArgs::default(),
-            &McpArgs::default(),
-            &args,
-        ),
+        Some(AgentCommand::Agent(args)) => controller::run_agent(&args, settings),
+        Some(AgentCommand::Ps(args)) => controller::run_ps(&args, settings),
+        Some(AgentCommand::Sessions(args)) => controller::run_sessions(&args, settings),
+        Some(AgentCommand::Skills(args)) => controller::run_skills(&args, settings),
+        Some(AgentCommand::Mcp(args)) => controller::run_mcp(&args, settings),
+        Some(AgentCommand::Memories(args)) => controller::run_memories(&args, settings),
+        Some(AgentCommand::Doctor(args)) => controller::run_doctor(&args, settings),
     }
-}
-
-/// Drive the four browsing surfaces. Each browser returns the surface the
-/// user jumped to with a digit key, so switching never exits to the shell.
-fn browse_surfaces(
-    initial: tui::common::Surface,
-    settings: &Settings,
-    sessions: &SessionsArgs,
-    skills: &SkillsArgs,
-    mcp: &McpArgs,
-    memories: &MemoriesArgs,
-) -> Result<()> {
-    use tui::common::Surface;
-    let mut next = Some(initial);
-    let mut state = tui::BrowseState::default();
-    while let Some(surface) = next {
-        next = match surface {
-            Surface::Sessions => controller::run_sessions(sessions, settings, &mut state)?,
-            Surface::Skills => controller::run_skills(skills, settings, &mut state)?,
-            Surface::Mcp => controller::run_mcp(mcp, &mut state)?,
-            Surface::Memories => controller::run_memories(memories, &mut state)?,
-        };
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -363,8 +395,6 @@ mod tests {
             cwd: Some(PathBuf::from("/work/project")),
             started_at: 1,
             run_time: 2,
-            cpu_percent: 3.0,
-            memory_bytes: 4,
             status: "sleeping".to_owned(),
         }
     }
@@ -380,6 +410,7 @@ mod tests {
             ("/opt/bin/omp", AgentKind::OhMyPi),
             ("/opt/bin/cursor-agent", AgentKind::Cursor),
             ("/opt/bin/grok", AgentKind::Grok),
+            ("/opt/bin/agy", AgentKind::Antigravity),
         ];
 
         for (executable, expected) in cases {
@@ -421,6 +452,17 @@ mod tests {
             recognize_agent(&process(
                 "/Applications/Grok Bot.app/Contents/MacOS/Grok Bot",
                 &["Grok Bot"]
+            )),
+            None
+        );
+        assert_eq!(
+            recognize_agent(&process("/usr/bin/agy-helper", &["agy-helper"])),
+            None
+        );
+        assert_eq!(
+            recognize_agent(&process(
+                "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+                &["Antigravity"]
             )),
             None
         );
@@ -471,10 +513,10 @@ mod tests {
         };
         let error = super::run(
             AgentArgs {
-                command: AgentCommand::Ps(PsArgs {
+                command: Some(AgentCommand::Ps(PsArgs {
                     json: false,
                     verbose: false,
-                }),
+                })),
             },
             &settings,
         )

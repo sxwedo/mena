@@ -12,8 +12,6 @@ fn process(executable: &str, command: &[&str]) -> ProcessSnapshot {
         cwd: Some(PathBuf::from("/work/project")),
         started_at: 100,
         run_time: 1,
-        cpu_percent: 0.0,
-        memory_bytes: 1,
         status: "running".to_owned(),
     }
 }
@@ -30,6 +28,7 @@ fn every_session_provider_has_one_static_adapter() {
         AgentKind::OhMyPi,
         AgentKind::Cursor,
         AgentKind::Grok,
+        AgentKind::Antigravity,
     ];
     assert_eq!(ProviderAdapter::SESSION_CATALOG.len(), kinds.len());
     for (adapter, kind) in ProviderAdapter::SESSION_CATALOG.into_iter().zip(kinds) {
@@ -71,6 +70,11 @@ fn native_resume_commands_are_argv_not_shell_fragments() {
             vec!["--resume", "session-id"],
         ),
         (AgentKind::Grok, "grok", vec!["--resume", "session-id"]),
+        (
+            AgentKind::Antigravity,
+            "agy",
+            vec!["--conversation", "session-id"],
+        ),
     ];
 
     for (kind, program, args) in cases {
@@ -160,4 +164,21 @@ fn resume_selectors_parse_only_provider_native_argv_positions() {
         )),
         vec!["wrapped-id"]
     );
+}
+
+#[test]
+fn agy_resume_selectors_parse_conversation_resume_and_short_r() {
+    for (cmd, expected) in [
+        (&["agy", "--conversation", "agy-id"][..], vec!["agy-id"]),
+        (&["agy", "--conversation=agy-eq"][..], vec!["agy-eq"]),
+        (&["agy", "--resume", "agy-res"][..], vec!["agy-res"]),
+        (&["agy", "--resume=agy-req"][..], vec!["agy-req"]),
+        (&["agy", "-r", "agy-short"][..], vec!["agy-short"]),
+        (&["agy", "--conversation"][..], Vec::new()),
+    ] {
+        assert_eq!(
+            ProviderAdapter::Antigravity.resume_selectors(&process("agy", cmd)),
+            expected
+        );
+    }
 }

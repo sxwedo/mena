@@ -1,13 +1,8 @@
 //! Mena-owned display-title overlays for cataloged sessions.
-//!
-//! Titles live in `session-titles.toml` under the mena config directory (or
-//! beside a non-user home used by tests). Native provider session files are
-//! never rewritten.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -23,13 +18,8 @@ struct TitleFile {
     titles: BTreeMap<String, String>,
 }
 
-/// Overlay path for a catalog rooted at `home`.
-///
-/// The current user's home uses the mena config directory so `XDG_CONFIG_HOME`
-/// is honored. Any other root (tests, alternate homes) keeps the overlay under
-/// that home so scans cannot read or write the real user file.
 pub(super) fn path_for(home: &Path) -> PathBuf {
-    if dirs::home_dir().is_some_and(|user_home| super::paths_equivalent(&user_home, home)) {
+    if dirs::home_dir().is_some_and(|h| super::paths_equivalent(&h, home)) {
         crate::settings::config_dir().join(OVERLAY_FILE)
     } else {
         home.join(".config/mena").join(OVERLAY_FILE)
@@ -37,51 +27,48 @@ pub(super) fn path_for(home: &Path) -> PathBuf {
 }
 
 pub(super) fn load(path: &Path) -> Result<BTreeMap<String, String>> {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) if contents.trim().is_empty() => return Ok(BTreeMap::new()),
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", path.display()));
-        }
+    let text = match fs::read_to_string(path) {
+        Ok(c) if c.trim().is_empty() => return Ok(BTreeMap::new()),
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
     };
     let parsed: TitleFile =
-        toml::from_str(&contents).with_context(|| format!("failed to parse {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))?;
     Ok(parsed
         .titles
         .into_iter()
-        .filter(|(_, title)| !title.trim().is_empty())
+        .filter(|(_, v)| !v.trim().is_empty())
         .collect())
 }
 
 pub(super) fn apply(sessions: &mut [AgentSession], overlay: &BTreeMap<String, String>) {
-    for session in sessions {
-        if let Some(title) = overlay.get(&session.target()) {
-            session.title = Some(title.clone());
+    if overlay.is_empty() {
+        return;
+    }
+    for s in sessions {
+        if let Some(t) = overlay.get(&s.target()) {
+            s.title = Some(t.clone());
         }
     }
 }
 
-/// Collapse whitespace and enforce the display-title length limit.
-///
-/// Returns `Ok(None)` when the title is empty after normalization so the
-/// caller can drop the overlay and restore the provider-native title.
 pub(super) fn normalize(title: &str) -> Result<Option<String>> {
-    let normalized = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
+    let norm = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() {
         return Ok(None);
     }
-    if normalized.chars().count() > MAX_TITLE_CHARS {
+    if norm.chars().count() > MAX_TITLE_CHARS {
         bail!("session title must be at most {MAX_TITLE_CHARS} characters");
     }
-    Ok(Some(normalized))
+    Ok(Some(norm))
 }
 
 pub(super) fn put(path: &Path, target: &str, title: Option<String>) -> Result<()> {
     let mut titles = load(path)?;
     match title {
-        Some(title) => {
-            titles.insert(target.to_owned(), title);
+        Some(t) => {
+            titles.insert(target.to_owned(), t);
         }
         None => {
             titles.remove(target);
@@ -92,30 +79,22 @@ pub(super) fn put(path: &Path, target: &str, title: Option<String>) -> Result<()
 
 fn persist(path: &Path, titles: &BTreeMap<String, String>) -> Result<()> {
     if titles.is_empty() {
-        return remove_if_present(path);
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        };
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p)?;
     }
     let rendered = toml::to_string_pretty(&TitleFile {
         titles: titles.clone(),
-    })
-    .context("failed to serialize session title overlay")?;
-    if path.exists() {
+    })?;
+    if path.exists() || !crate::fs::atomic_create_private(path, rendered.as_bytes())? {
         crate::fs::atomic_write(path, rendered.as_bytes())
-    } else if crate::fs::atomic_create_private(path, rendered.as_bytes())? {
-        Ok(())
     } else {
-        crate::fs::atomic_write(path, rendered.as_bytes())
-    }
-}
-
-fn remove_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("failed to remove {}", path.display())),
+        Ok(())
     }
 }
 

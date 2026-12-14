@@ -44,17 +44,22 @@ mise run build
 ## 快速开始
 
 ```sh
+mena                          # 打开统一的四标签交互控制台（按 1–4 切换页面）
+mena doctor                   # 全面检查配置、Agent、进程、Session、Skill、MCP 与记忆
 mena agent                    # 在当前目录选择并启动 Agent
 mena ag claude                # 启动 Claude Code
 mena ag codex --resume        # 恢复当前项目最近的 Codex Session
 mena ps                       # 列出运行中的编码 Agent 进程
 mena sessions                 # 浏览已保存 Session
+mena ss search "refactor"     # 并发搜索已保存 Session 的对话全文
+mena ss inspect codex:019f... # 直接在 CLI 检查单个 Session 详情
 mena ss --provider cursor     # 按 Provider 筛选 Session
 mena ss --include-subagents   # 显示已识别的 SubAgent 会话，列表内按 a 切换
 mena skills                   # 浏览已安装的 Agent Skill
 mena sk inspect ponytail      # 检查唯一命名的 Skill
 mena mcp                      # 交互浏览 MCP 注册
 mena mcp open codegraph       # 打开来源配置并定位到该注册
+mena mcp toggle codegraph     # 原地启用或禁用可写的 MCP 注册
 mena mcp inspect codegraph --probe  # 显式发现实时 MCP 元数据
 mena memories                 # 浏览 Agent 记忆文件
 mena ms inspect CLAUDE.md     # 读取唯一命名的记忆文件
@@ -62,11 +67,13 @@ mena ms inspect CLAUDE.md     # 读取唯一命名的记忆文件
 
 | 命令 | 用途 |
 |---|---|
+| `mena` | 在 TTY 下打开统一四标签交互终端（管道/非 TTY 下打印帮助） |
+| `mena doctor` | 检查本地环境：配置、已安装 Agent、运行中进程与各类目录状态 |
 | `mena agent` / `mena ag` | 启动 Agent，支持新建或恢复原生 Session |
 | `mena ps` | 列出运行中的编码 Agent 进程 |
-| `mena sessions` / `mena ss` | 搜索、检查、从消息分叉、重命名、恢复、换 Agent 继续、导出和删除 Session |
+| `mena sessions` / `mena ss` | 搜索、检查、分叉、重命名、恢复、换 Agent 继续、导出、移入回收站与恢复 Session |
 | `mena skills` / `mena sk` | 列出、筛选、检查和浏览 Agent Skill |
-| `mena mcp` | 分组浏览注册，打开/编辑/删除配置，并显式探测元数据 |
+| `mena mcp` | 分组浏览注册，打开/编辑/开关/删除配置，并显式探测元数据 |
 | `mena memories` / `mena ms` | 浏览、读取、编辑和删除 Agent 记忆文件 |
 | `mena config init` | 创建 `~/.config/mena/config.toml` |
 
@@ -87,6 +94,7 @@ Sessions、Skills、MCP 和 Memories 之间直接切换。MCP 页面中，`p` �
 | Oh My Pi | ✓ | ✓ | handoff 到 Claude/Codex | 上下文³ | ✓ |
 | Cursor Agent | ✓ | ✓² | handoff 到 Claude/Codex/OMP | 上下文³ | ✓ |
 | Grok | ✓ | ✓ | handoff 到 Claude/Codex/OMP | 上下文³ | — |
+| Antigravity (`agy`) | ✓ | ✓² | handoff 到 Claude/Codex/OMP | 上下文³ | — |
 | Goose | ✓ | — | — | — | ✓ |
 | 自定义配置 | ✓ | — | — | — | — |
 

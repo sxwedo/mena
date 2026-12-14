@@ -1,9 +1,15 @@
 # Terminal interface
 
 `mena` uses a shared **Calm Console** interface across the agent launcher,
-Session browser, Skill browser, and MCP registry. It is designed for sustained,
-keyboard-first work: clear enough to scan quickly, restrained enough to leave
-open all day.
+Session browser, Skill browser, MCP registry, and Memories browser. Running bare
+`mena` in an interactive terminal opens this unified 4-tab console directly on
+Sessions (when stdin or stdout is not a TTY, bare `mena` prints CLI help and
+exits cleanly). It is designed for sustained, keyboard-first work: clear enough
+to scan quickly, restrained enough to leave open all day.
+
+`mena doctor [--json]` performs a concurrent read-only health check across
+configuration, installed agents, live processes, saved sessions, skills, MCP
+registrations, and memory files without starting external probes.
 
 ## Visual language
 
@@ -34,6 +40,9 @@ The same key means the same thing in every browser:
 - `o` opens the native artifact: the Skill directory, the MCP source config,
   or the memory file in the configured editor.
 - `e` edits a native configuration; it never exports.
+- `t` toggles enabled/disabled state in the MCP browser (on writable sources) or
+  starts session renaming in the Sessions browser.
+- `y` copies the native resume command in Sessions (and confirms destructive actions).
 - In the MCP browser, `p` requests a live probe. It always shows a confirmation
   naming the selector, source, and what will run before starting a configured
   server or contacting its endpoint.

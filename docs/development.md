@@ -10,27 +10,29 @@ main.rs
       ├── controller.rs      command orchestration
       ├── continuation.rs    cross-agent import and handoff policy
       ├── process.rs         provider recognition and live evidence
-      ├── session.rs         provider-neutral session model and safety
+      ├── session.rs         provider-neutral session model, parallel scan, and safety
+      │   ├── session/cache.rs   binary metadata & dir-mtime cache (sessions-v3.bin)
+      │   ├── session/titles.rs  mena-owned display title overlays
+      │   ├── session/trash.rs   trash move, listing, and restore
+      │   ├── session/relocate.rs Claude project store relocation
       │   └── session/adapter.rs
       │       ├── storage.rs native layouts and index cleanup
-      │       └── detail.rs  transcript normalization
-      ├── skill.rs           Skill catalog, selection, and read containment
-      │   └── skill/adapter
-      │       ├── storage.rs discovery and directory reads
-      │       └── detail.rs  bounded text and frontmatter parsing
+      │       ├── detail.rs  transcript normalization
+      │       └── fork.rs    bounded native Codex fork requests
+      ├── skill.rs           Skill catalog, selection, frontmatter, and read containment
+      ├── memory.rs          static memory & instruction file catalog
       ├── mcp.rs             registration model, catalog, and probe gate
-      │   ├── adapter.rs     closed client-config discovery seam
-      │   │   ├── common.rs  normalization and redaction
-      │   │   ├── edit.rs    source location and native config mutations
-      │   │   ├── storage.rs bounded configuration I/O
-      │   │   ├── codex.rs / json_clients.rs / goose.rs
-      │   │   └── plugins.rs enabled-plugin discovery and containment
+      │   ├── adapter.rs     closed client-config discovery, redaction, and private connections
+      │   ├── edit.rs        source-line location and native TOML/JSON toggle & deletion
       │   └── probe.rs       explicit protocol metadata discovery
-      ├── tui
-      │   ├── agent_launcher
-      │   ├── mcp
-      │   ├── session
-      │   └── skill
+      ├── tui/
+      │   ├── mod.rs / shell.rs unified 4-tab TUI host and background worker loop
+      │   ├── widgets.rs     Calm Console theme, shared table pane, and key hints
+      │   ├── launcher.rs    interactive agent and continuation selectors
+      │   ├── session.rs     virtualized Session browser and detail inspector
+      │   ├── skill.rs       Skill tree browser and Markdown preview
+      │   ├── mcp.rs         grouped MCP browser, toggle/delete modals, and probe integration
+      │   └── memory.rs      Memory file browser and preview
       ├── settings.rs
       ├── editor.rs          shell-free external editor launch
       ├── export.rs / clipboard.rs / fs.rs
@@ -107,18 +109,16 @@ compiled-in provider.
 
 ## Adding MCP client support
 
-1. Extend the closed discovery sequence in `mcp/adapter.rs`.
-2. Keep native parsing in a focused adapter and normalize through
-   `mcp/adapter/common.rs`.
-3. Preserve the split between serializable `McpRegistration` and private
+1. Extend the closed discovery sequence and focused helpers in `mcp/adapter.rs`.
+2. Preserve the split between serializable `McpRegistration` and private
    `McpConnection`; never put credential values in a public model.
-4. Add interface tests for every native source/scope, ambiguity, unknown
+3. Add interface tests for every native source/scope, ambiguity, unknown
    fields, redaction, environment expansion, and malformed transport.
-5. Add live transport support only in `mcp/probe.rs`, with explicit opt-in,
+4. Add live transport support only in `mcp/probe.rs`, with explicit opt-in,
    time/item/page bounds, sanitized errors, and zero tool calls.
-6. If the client is writable, add native update behavior and interface tests in
-   `mcp/adapter/edit.rs`; do not infer a generic enable field.
-7. Update [the MCP source and metadata matrix](mcp.md).
+5. If the client is writable, add native update behavior and interface tests in
+   `mcp/edit.rs`; do not infer a generic enable field.
+6. Update [the MCP source and metadata matrix](mcp.md).
 
 ## Verification
 
@@ -136,6 +136,8 @@ mise run build
 
 `mise run verify` runs formatting checks, type checking, all tests, pedantic and
 nursery Clippy with warnings denied, and rustdoc with warnings denied.
+`Cargo.toml` sets `[profile.release]` (`lto = "thin"`, `codegen-units = 1`,
+`strip = "symbols"`) for compact, fast release binaries.
 
 Message forks use `session/adapter/fork.rs` for explicit, bounded native Codex
 requests after checking installed `lastTurnId` schema support. Other message
